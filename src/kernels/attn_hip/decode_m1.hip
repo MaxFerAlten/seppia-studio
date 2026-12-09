@@ -475,8 +475,11 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
         float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int q = 0; q < cs; ++q) {
             const float f = wr[q];
-            // HIP: no __ldcg intrinsic; plain load (the cache hint does not change results).
-            const float4 a = *reinterpret_cast<const float4*>(src + q * k_gqa * k_pstr) + d4;
+            // HIP: no __ldcg intrinsic; plain load (the cache hint does not change
+            // results). Index form must match the CUDA original's
+            // __ldcg(reinterpret_cast<const float4*>(...) + d4): the [d4] cast form,
+            // NOT *(cast) + d4 (that would add d4 to every component of element 0).
+            const float4 a = reinterpret_cast<const float4*>(src + q * k_gqa * k_pstr)[d4];
             o.x = fmaf(a.x, f, o.x);
             o.y = fmaf(a.y, f, o.y);
             o.z = fmaf(a.z, f, o.z);
