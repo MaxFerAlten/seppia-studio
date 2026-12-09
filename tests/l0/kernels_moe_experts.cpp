@@ -1,8 +1,14 @@
 #include "l0_common.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/common_hip/quant_blocks.cuh"
+#include "kernels/moe_hip/cache.h"
+#include "kernels/moe_hip/moe.h"
+#else
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#endif
 #include "nn/moe.h"
 #include "models/common/nvfp4_reorder.h"
 
@@ -1138,6 +1144,12 @@ double bench_stream_avg_us(Stream stream, int warmup, int iters, Fn&& fn, bool u
     for (int i = 0; i < warmup; ++i) fn(i);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (use_graph) {
+#ifdef SEPPIA_HIP_BACKEND
+        // HIP graphs are a P3.2+ item (debt: "graphs plain + VMM");
+        // hipGraphInstantiate has a different arity than CUDA's, so the
+        // capture path is not mapped. Fail loud rather than bench silently.
+        SEPPIA_CHECK(false, "CUDA graphs are not supported on the HIP backend yet");
+#else
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -1152,6 +1164,7 @@ double bench_stream_avg_us(Stream stream, int warmup, int iters, Fn&& fn, bool u
         CUDA_CHECK(cudaEventSynchronize(ev1));
         CUDA_CHECK(cudaGraphExecDestroy(exec));
         CUDA_CHECK(cudaGraphDestroy(graph));
+#endif  // SEPPIA_HIP_BACKEND
     } else {
         CUDA_CHECK(cudaEventRecord(ev0, stream));
         for (int i = 0; i < iters; ++i) fn(warmup + i);

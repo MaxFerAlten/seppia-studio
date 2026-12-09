@@ -69,6 +69,23 @@ if(SEPPIA_ENABLE_HIP)
     set(CMAKE_HIP_ARCHITECTURES gfx1100)
   endif()
   find_package(hip REQUIRED)
+  # ROCm's hip-config-amd.cmake appends SHELL:-x hip to hip::device's
+  # INTERFACE_COMPILE_OPTIONS, gated on COMPILE_LANGUAGE:CXX. The *_hip
+  # libraries carry no CXX sources (their .hip units get -x hip from CMake's
+  # HIP rules, not from the interface — verified in build.make), so nothing
+  # hit this before; host-only CXX TUs that link the HIP stack (L0 tests,
+  # P3.1) receive the flag and fail on compilers that don't know -x hip (the
+  # project CXX compiler is g++). Strip it from the imported target's
+  # interface options: host test TUs compile as plain C++.
+  get_property(_hip_device_opts TARGET hip::device PROPERTY INTERFACE_COMPILE_OPTIONS)
+  if(_hip_device_opts)
+    # hip-config quoted-expands its ARGN list, so the value stores as a
+    # 2-element list: "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-x" + "hip>".
+    # Drop both fragments of that genex (only the -x hip one; any
+    # --offload-arch genex a future ROCm adds would survive).
+    list(FILTER _hip_device_opts EXCLUDE REGEX "COMPILE_LANGUAGE:CXX>:SHELL:-x( hip)?$|^hip>$")
+    set_property(TARGET hip::device PROPERTY INTERFACE_COMPILE_OPTIONS "${_hip_device_opts}")
+  endif()
   set(SEPPIA_HIP_PRESET "rdna3_24gb" CACHE STRING
       "Serving preset name for the HIP backend (P1.1 placeholder; runtime profile lands later)")
 endif()
@@ -643,5 +660,23 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_prefill tests/l1/model_prefill.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_drafter tests/l1/model_drafter.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_vision tests/l1/model_vision.cpp seppia_engine_cuda seppia_image)
+  endif()
+
+  if(SEPPIA_ENABLE_HIP)
+    # HIP L0 smokes (P3.1): first wave — moe experts + moe cache. Same test
+    # names as the CUDA registrations above (only one backend is active per
+    # config, so no collisions). SEPPIA_HIP_BACKEND=1 reaches the test TU via
+    # the PUBLIC compile definition on seppia_kernels_moe_hip (types.h seam);
+    # tests/l0/hip_compat stands in for the transitive <cuda_*.h> includes in
+    # the production nn/ headers. graph_avg_us (CUDA graphs) is excluded on
+    # HIP builds — not needed by this wave.
+    seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp
+                    seppia_kernels_moe_hip seppia_gpu_hip seppia_models_common_host)
+    seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp
+                    seppia_kernels_moe_hip seppia_gpu_hip)
+    target_include_directories(test_kernels_moe_experts PRIVATE
+                               "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
+    target_include_directories(test_kernels_moe_cache PRIVATE
+                               "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
   endif()
 endif()

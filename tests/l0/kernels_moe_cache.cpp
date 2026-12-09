@@ -1,6 +1,10 @@
 #include "l0_common.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/cache.h"
+#else
 #include "kernels/moe/cache.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
