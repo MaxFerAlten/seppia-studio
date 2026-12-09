@@ -34,9 +34,15 @@ __global__ void __launch_bounds__(256) fp8_rows_kernel(const __hip_bfloat16* __r
     const float s = warp_bf16_row_amax(wr, cols, lane) / 448.0f;
     if (lane == 0) scales[row] = s;
     for (int k = lane; k < cols; k += 32) {
+        // OCP E4M3 encode (fp8x::f32_to_e4m3), NOT the ROCm FNUZ intrinsic:
+        // the scale is calibrated to the OCP max (s = amax/448) and every
+        // consumer decodes OCP (fp8x decoders, hipBLASLt HIP_R_8F_E4M3). FNUZ
+        // would clip at 240 and inflate ~2x on decode. The clamp inside
+        // f32_to_e4m3 cannot change the result here (|w/s| <= 448 by
+        // construction, up to a 1-ulp double-rounding edge SATFINITE handles
+        // identically).
         q[static_cast<std::size_t>(row) * cols + k] =
-            s > 0.0f ? __hip_cvt_float_to_fp8(__bfloat162float(wr[k]) / s, __HIP_SATFINITE, __HIP_E4M3_FNUZ)
-                     : 0;
+            s > 0.0f ? fp8x::f32_to_e4m3(__bfloat162float(wr[k]) / s) : 0;
     }
 }
 

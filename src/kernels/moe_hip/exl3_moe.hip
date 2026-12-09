@@ -1,6 +1,7 @@
 #include "core/hip/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "kernels/common_hip/cp_async.cuh"
 #include "kernels/common_hip/exl3_device.cuh"
 #include "kernels/common_hip/l2.cuh"
 #include "kernels/moe_hip/moe.h"
@@ -15,41 +16,13 @@
 #include <cstdint>
 
 // ---------------------------------------------------------------------------
-// HIP phase 2: restatement of the CUDA common/mma.cuh helpers used by exl3
-// (exl3_moe.hip does not include moe_device.cuh). common_hip/mma.cuh is a stub
-// (provides NOTHING). Bodies are identical to moe_device.cuh's restatements:
-//   - cp.async -> synchronous global->shared copies; commit/wait are no-ops
-//     (the existing __syncthreads()/__syncwarp() at each stage supply the
-//     visibility barrier).
-//   - mma.sync/ldmatrix -> zero-fill stubs under !SEPPIA_HIP_ENABLE_TC (TC off;
-//     the exl3 wgemm paths are not selected on HIP; phase 3 = WMMA/scalar).
-//   - smem_addr -> 0: HIP has no shared-address window; its only consumer here
-//     (ldmatrix_x4 void*) is a zero-fill stub.
-// Placed BEFORE first use (two-phase name lookup).
+// HIP phase 2: the cp.async family (cp_async16/..., commit/wait, smem_addr)
+// used by exl3 is restated ONCE in kernels/common_hip/cp_async.cuh (included
+// above; exl3_moe.hip does not include moe_device.cuh). What stays local:
+// the mma.sync/ldmatrix zero-fill stubs under !SEPPIA_HIP_ENABLE_TC (TC off;
+// the exl3 wgemm paths are not selected on HIP; phase 3 = WMMA/scalar).
 // ---------------------------------------------------------------------------
 namespace seppia::kernels {
-
-__device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
-    (void)ptr;
-    return 0u;
-}
-
-__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
-                                           int src_bytes = 16) {
-    auto* d = static_cast<uint8_t*>(smem_dst);
-    const auto* s = static_cast<const uint8_t*>(gmem_src);
-#pragma unroll
-    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : static_cast<uint8_t>(0);
-}
-__device__ __forceinline__ void cp_async16(uint32_t smem_dst_addr, const void* gmem_src,
-                                           int src_bytes = 16) {
-    (void)smem_dst_addr;
-    (void)gmem_src;
-    (void)src_bytes;
-}
-__device__ __forceinline__ void cp_async_commit() {}
-template <int k_groups>
-__device__ __forceinline__ void cp_async_wait() {}
 
 #if !defined(SEPPIA_HIP_ENABLE_TC)
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],

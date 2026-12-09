@@ -1,3 +1,4 @@
+#include "kernels/common_hip/cp_async.cuh"
 #include "kernels/common_hip/dp4a.cuh"
 #include "kernels/common_hip/topk.cuh"
 #include "kernels/dense_hip/reduce.cuh"
@@ -2353,7 +2354,7 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
             }
         } else if constexpr (k_m >= 2) {
 #if defined(SEPPIA_HIP_ENABLE_TC)
-            if (is_wave_balanced(rows, 6)) {
+            if (is_wave_balanced(rows, 6, facts)) {
                 launch_wo_mma<k_f, K, k_m, 6, 4, E, k_evict>(rows, use_pdl, stream, wp, sc, epi);
                 return;
             }

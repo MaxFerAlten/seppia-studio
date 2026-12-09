@@ -5,6 +5,7 @@
 #include "core/host/math.h"
 #include "kernels/attn_hip/attn.h"
 #include "kernels/common_hip/convert.cuh"
+#include "kernels/common_hip/cp_async.cuh"
 #include "kernels/common_hip/dispatch.cuh"
 #include "kernels/common_hip/fp8x.cuh"
 #include "kernels/common_hip/l2.cuh"
@@ -19,58 +20,9 @@
 #include <cstdint>
 #include <type_traits>
 
-// HIP phase 2: cp.async / __pipeline have no AMD equivalent in this codebase
-// (common_hip/mma.cuh intentionally provides nothing). These synchronous
-// global->register->shared fallbacks preserve the staging structure and
-// semantics: the copy completes at issue time, so commit/wait become no-ops
-// and the data is visible to the issuing thread immediately; the __syncthreads()
-// that follows the (now empty) waits still orders cross-thread reads exactly as
-// the CUDA cp.async.wait + __syncthreads pattern did. Partial-copy zero-fill
-// matches cp.async src_bytes semantics. Phase-3 may revisit for overlap.
-namespace seppia::kernels {
-
-__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
-                                           int src_bytes = 16) {
-    if (src_bytes == 16) {
-        *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
-        return;
-    }
-    auto* d = static_cast<uint8_t*>(smem_dst);
-    const auto* s = static_cast<const uint8_t*>(gmem_src);
-    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : 0u;
-}
-
-__device__ __forceinline__ void cp_async_ca16(void* smem_dst, const void* gmem_src) {
-    *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
-}
-
-__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
-    *reinterpret_cast<uint32_t*>(smem_dst) = *reinterpret_cast<const uint32_t*>(gmem_src);
-}
-
-__device__ __forceinline__ void cp_async4_z(void* smem_dst, const void* gmem_src, bool pred) {
-    *reinterpret_cast<uint32_t*>(smem_dst) =
-        pred ? *reinterpret_cast<const uint32_t*>(gmem_src) : 0u;
-}
-
-__device__ __forceinline__ void cp_async_commit() {}
-
-template <int k_groups>
-__device__ __forceinline__ void cp_async_wait() {}
-
-__device__ __forceinline__ void cp_async_wait_all() {}
-
-// HIP: swizzle_chunk is a plain int XOR swizzle (CUDA common/mma.cuh provided
-// it next to the ldmatrix wrappers; common_hip/mma.cuh provides nothing). It
-// has no TC dependency and is used by the non-TC staging helpers, so it is
-// restated here verbatim (same namespace as the CUDA original).
-// XOR with (row & 7) spreads 8 consecutive rows across distinct 16-byte SMEM banks.
-template <int k_chunks>
-__device__ __forceinline__ int swizzle_chunk(int row, int chunk) {
-    return row * (k_chunks * 8) + ((chunk ^ (row & 7)) << 3);
-}
-
-}  // namespace seppia::kernels
+// The cp.async family (cp_async16/8/4/..., commit/wait, smem_addr,
+// swizzle_chunk) is restated ONCE in kernels/common_hip/cp_async.cuh (included
+// above) — see that header for the synchronous-fallback rationale.
 namespace seppia::kernels::attn::detail {
 
 inline constexpr int k_hq = 24;

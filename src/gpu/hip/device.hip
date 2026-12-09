@@ -75,15 +75,17 @@ Facts read(int device_index) {
     f.l2_bytes = prop.l2CacheSize > 0 ? static_cast<std::size_t>(prop.l2CacheSize) : 0;
     f.vram_bytes = prop.totalGlobalMem;
 
-    // TODO(verify): version encoding vs the CUDA scheme these fields assume
-    // (major*1000 + minor*10), hipDriverGetVersion availability in ROCm 7.16,
-    // and HIP_VERSION_* visibility via <hip/hip_runtime.h>.
+    // TODO(verify): runtime/driver version encoding vs the CUDA scheme these
+    // fields assume (major*1000 + minor*10); hipRuntimeGetVersion/
+    // hipDriverGetVersion verified callable in ROCm 7.16. Informational only:
+    // the l2_hints_off_reason runtime/driver branches are unreachable on HIP
+    // (has_l2_hints_compiled == false below).
     HIP_CHECK(hipRuntimeGetVersion(&f.cuda_runtime_version));
     HIP_CHECK(hipDriverGetVersion(&f.cuda_driver_version));
 
-#if defined(HIP_VERSION_MAJOR) && defined(HIP_VERSION_MINOR)
-    f.cuda_toolkit_version = HIP_VERSION_MAJOR * 1000 + HIP_VERSION_MINOR * 10;
-#endif
+    // cuda_toolkit_version stays 0 on HIP: it is a CUDA-specific field, and
+    // feeding the HIP version into it made doctor print "built with CUDA
+    // 7.16, needs 13.4+" (see common_hip/l2.hip cuda_toolkit_version).
 
     // gfx1100 phase-0 verified (ROCm 7.16): the CUDA-only features are not
     // ported; L2-hint kernels are CUDA-only and seppia_gpu_hip does not link them.

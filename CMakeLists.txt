@@ -265,6 +265,10 @@ if(SEPPIA_ENABLE_HIP)
   seppia_link(seppia_gpu_hip PUBLIC seppia_gpu_host seppia_core_hip hip::device)
   seppia_library(seppia_kernels_blas_hip src/kernels/blas_hip)
   seppia_link(seppia_kernels_blas_hip PUBLIC seppia_core_hip hip::device)
+  # Same seam define as the other kernel libs: blas.h/blas.hip use seppia::Stream;
+  # without it this TU would mangle CUstream_st* while every other HIP TU sees
+  # hipStream_t (undefined reference at the phase-3 engine link).
+  target_compile_definitions(seppia_kernels_blas_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
   # P1.2 test gate: facts probe executable (attribute queries only, no allocations).
   if(NOT WIN32)

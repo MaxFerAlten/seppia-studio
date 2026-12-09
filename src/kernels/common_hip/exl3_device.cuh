@@ -77,7 +77,8 @@ __device__ __forceinline__ void decode_k8_mcg_words(uint32_t u0, uint32_t u1, ui
     b1[1] = decode_mcg2(s6, s7);
 }
 
-// Requires full-warp uniform call (0xFFFFFFFFu active mask) and 8-byte aligned tile for K=8.
+// Requires full-warp uniform call (0xFFFFFFFFull active mask — wave32 shfl
+// masks are 64-bit on HIP) and 8-byte aligned tile for K=8.
 template <int K>
 __device__ __forceinline__ void ldg_decode_mcg(const uint32_t* tile, int lane, uint32_t (&b0)[2],
                                                uint32_t (&b1)[2]) {

@@ -1,5 +1,6 @@
-#include "hip/hip_runtime.h"
 #pragma once
+
+#include "hip/hip_runtime.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -73,9 +74,54 @@ __device__ __forceinline__ void unpack_e4m3x16(const uint4& v, float* out) {
     unpack_e4m3x4(v.w, out + 12);
 }
 
+// OCP E4M3 encode (bias 7, max 448, NaN=0x7F), single-rounding RNE, matching
+// CUDA __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3). ROCm 7.16 only
+// offers __HIP_E4M3_FNUZ (bias 8, max 240, no NaN) via __hip_cvt_float_to_fp8
+// — a DIFFERENT format — so the encode is manual to stay consistent with the
+// OCP bit-manipulation decoders below; an FNUZ encode would inflate values ~2x
+// on the OCP decode path (1.0 -> 0x40 -> 2.0) and clip the amax/448 scaling
+// the pipeline uses (dense dequant.hip) at 240.
 __device__ __forceinline__ uint8_t f32_to_e4m3(float x) {
+    // Clamp first: also normalizes NaN to -448 exactly like the CUDA original
+    // (fmaxf(NaN, -448) = -448) and makes every overflow path unreachable.
     const float clamped = fminf(fmaxf(x, -448.0f), 448.0f);
-    return static_cast<uint8_t>(__hip_cvt_float_to_fp8(clamped, __HIP_SATFINITE, __HIP_E4M3_FNUZ));
+    const uint32_t b = __float_as_uint(clamped);
+    const uint32_t sign = (b >> 24) & 0x80u;
+    const uint32_t a = b & 0x7FFFFFFFu;  // |x| bits; finite, <= 448
+    const int32_t e32 = static_cast<int32_t>(a >> 23);  // 0 = f32 zero/subnormal
+    const uint32_t m23 = a & 0x7FFFFFu;
+    // RNE over the 20 dropped mantissa bits: round = bit 19, sticky = bits 18:0.
+    uint32_t man = m23 >> 20;
+    const uint32_t round_bit = (m23 >> 19) & 1u;
+    const bool sticky = (m23 & 0x7FFFFu) != 0u;
+    if (round_bit && (sticky || (man & 1u))) man += 1u;  // man may carry to 8
+    if (e32 == 0) return static_cast<uint8_t>(sign);  // +-0 (f32 subnormals << 2^-9 min)
+    const int32_t e = e32 - 127;  // unbiased exponent of |x|, in [-126, 8] after clamp
+    if (e >= -6) {
+        // Normal E4M3: exponent field = e + 7 in [1, 15]. e4 == 16 and (15,7)=NaN
+        // are unreachable: the clamp caps |x| at 448 = 0x7E (E15,M6).
+        uint32_t e4 = static_cast<uint32_t>(e + 7);
+        if (man == 8u) {
+            man = 0u;
+            e4 += 1u;
+        }
+        return static_cast<uint8_t>(sign | (e4 << 3) | man);
+    }
+    // Subnormal E4M3 (e < -6): value = M * 2^-9, M in [0, 7]; M = RNE(|x| * 2^9).
+    // |x| = (2^23 | m23) * 2^(e32-150)  =>  |x| * 2^9 = mwh * 2^(e32-141).
+    const uint32_t mwh = (1u << 23) | m23;
+    const int32_t shift = 141 - e32;  // >= 21 here (e32 <= 120)
+    uint32_t m = 0u;
+    if (shift < 32) {
+        m = mwh >> shift;  // integer part; <= 3 bits for shift >= 21
+        const uint32_t rbit = (mwh >> (shift - 1)) & 1u;
+        const bool sbit = (mwh & ((1u << (shift - 1)) - 1u)) != 0u;
+        if (rbit && (sbit || (m & 1u))) m += 1u;  // M may carry to 8
+    }
+    // shift >= 32 => |x| * 2^9 < 0.5 strictly => M = 0. M == 8 carries into the
+    // smallest normal: 8 * 2^-9 = 2^-6 = E4:1,M:0 = 0x08.
+    if (m == 8u) return static_cast<uint8_t>(sign | 0x08u);
+    return static_cast<uint8_t>(sign | m);
 }
 
 __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
@@ -96,8 +142,15 @@ __device__ __forceinline__ uint32_t f32x4_to_e4m3x4(float a, float b, float c, f
 }
 
 __device__ __forceinline__ float e4m3_round(float x) {
-    return __half2float(__half(
-        __hip_cvt_fp8_to_halfraw(__hip_cvt_float_to_fp8(x, __HIP_SATFINITE, __HIP_E4M3_FNUZ), __HIP_E4M3_FNUZ)));
+    // CUDA original: __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, SATFINITE,
+    // E4M3), E4M3) — no clamp, NaN passthrough. Mirror: NaN passthrough, then
+    // encode (+-Inf saturates to +-448 via the clamp, matching SATFINITE), then
+    // the exact OCP decode (E4M3 values are exactly representable in FP16; the
+    // 2^8 rescale in e4m3x2_to_f16x2 is exact).
+    if (x != x) return x;
+    const uint8_t byte = f32_to_e4m3(x);
+    const uint32_t h2 = e4m3x2_to_f16x2(static_cast<uint32_t>(byte));
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(h2 & 0xFFFFu)));
 }
 
 }  // namespace seppia::kernels::fp8x

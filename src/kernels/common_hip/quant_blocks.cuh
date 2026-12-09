@@ -1,5 +1,6 @@
-#include "hip/hip_runtime.h"
 #pragma once
+
+#include "hip/hip_runtime.h"
 
 #include <cstddef>
 #include <cstdint>

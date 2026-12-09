@@ -3,6 +3,7 @@
 #include "kernels/common_hip/dp4a.cuh"
 #include "kernels/common_hip/arch.cuh"
 #include "kernels/common_hip/convert.cuh"
+#include "kernels/common_hip/cp_async.cuh"
 #include "kernels/common_hip/dispatch.cuh"
 #include "kernels/common_hip/fp8x.cuh"
 #include "kernels/common_hip/l2.cuh"
@@ -20,33 +21,16 @@
 #include <type_traits>
 
 // ---------------------------------------------------------------------------
-// HIP phase 2 restatements of the CUDA common/mma.cuh helpers.
-// common_hip/mma.cuh is an intentional stub (provides NOTHING) so ungated TC
-// call sites fail loudly. These keep the moe kernels compiling with TC OFF:
-//   - cp.async family -> synchronous global->shared copies (no AMD async-copy
-//     intrinsic here; phase-3 may tune). commit/wait are no-ops: the sync copy
-//     already landed and the existing __syncthreads()/__syncwarp() at each
-//     pipeline stage supplies the visibility barrier. cp_async_wait is NOT a
-//     __syncthreads — several call sites sit in per-warp-divergent loops.
-//   - mma.sync/ldmatrix wrappers -> zero-fill stubs under !SEPPIA_HIP_ENABLE_TC.
-//     These kernels are not selected on HIP (core layer reports cc=7.5 < 80/89;
-//     the 120a fast kernels are behind SEPPIA_HAS_SM120A). Phase 3 = WMMA/scalar.
-//   - smem_addr -> 0: HIP has no shared-address window; its only consumers here
-//     (cp_async16 uint32 + ldmatrix_x4 uint32) are stubs that ignore the value.
-// Placed BEFORE first use (two-phase name lookup in the templates below).
+// HIP phase 2: the cp.async family (cp_async16/8/4/..., commit/wait, smem_addr,
+// swizzle_chunk) is restated ONCE in kernels/common_hip/cp_async.cuh (included
+// above; synchronous global->shared fallback, see that header for rationale).
+// What stays local here: the mma.sync/ldmatrix zero-fill stubs under
+// !SEPPIA_HIP_ENABLE_TC — common_hip/mma.cuh is an intentional stub (provides
+// NOTHING) so ungated TC call sites fail loudly. These kernels are not
+// selected on HIP (core layer reports cc=7.5 < 80/89; the 120a fast kernels
+// are behind SEPPIA_HAS_SM120A). Phase 3 = WMMA/scalar.
 // ---------------------------------------------------------------------------
 namespace seppia::kernels {
-
-template <int k_chunks>
-__device__ __forceinline__ int swizzle_chunk(int row, int chunk) {
-    return row * (k_chunks * 8) + ((chunk ^ (row & 7)) << 3);
-}
-
-__device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
-    // HIP: no __cvta_generic_to_shared; consumers are TC stubs (value unused).
-    (void)ptr;
-    return 0u;
-}
 
 // HIP: __float2bfloat162_rn (single-float broadcast) is absent; splat both comps.
 __device__ __forceinline__ __hip_bfloat162 bf16x2_splat(float x) {
@@ -55,33 +39,6 @@ __device__ __forceinline__ __hip_bfloat162 bf16x2_splat(float x) {
     r.y = __float2bfloat16(x);
     return r;
 }
-
-// Synchronous global->shared copies (HIP: no cp.async). void* form is a real
-// copy (W-matrix/scale loads use real smem pointers); uint32-address form is a
-// no-op (A-fragment loads feed the ldmatrix/mma stubs -> zero output).
-__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
-                                           int src_bytes = 16) {
-    auto* d = static_cast<uint8_t*>(smem_dst);
-    const auto* s = static_cast<const uint8_t*>(gmem_src);
-#pragma unroll
-    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : static_cast<uint8_t>(0);
-}
-__device__ __forceinline__ void cp_async16(uint32_t smem_dst_addr, const void* gmem_src,
-                                           int src_bytes = 16) {
-    (void)smem_dst_addr;
-    (void)gmem_src;
-    (void)src_bytes;
-}
-__device__ __forceinline__ void cp_async8(void* smem_dst, const void* gmem_src) {
-    *static_cast<uint2*>(smem_dst) = *static_cast<const uint2*>(gmem_src);
-}
-__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
-    *static_cast<uint32_t*>(smem_dst) = *static_cast<const uint32_t*>(gmem_src);
-}
-__device__ __forceinline__ void cp_async_commit() {}
-template <int k_groups>
-__device__ __forceinline__ void cp_async_wait() {}
-__device__ __forceinline__ void cp_async_wait_all() {}
 
 #if !defined(SEPPIA_HIP_ENABLE_TC)
 // HIP phase 2 (TC off): zero-fill stubs for the mma.sync/ldmatrix wrappers.
