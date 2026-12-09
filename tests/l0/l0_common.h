@@ -1,16 +1,26 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP build: the harness goes through the core/hip glue + compat shim
+// (tests/l0/l0_hip_shim.h); the CUDA includes below are replaced by the
+// shim's mappings.
+#include "l0_hip_shim.h"
+#else
 #include "core/cuda/check.h"
 #include "core/cuda/memory.h"
 #include "core/cuda/stream.h"
+#endif
+
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "seppia/gpu.h"
 #include "test_support.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -410,6 +420,11 @@ inline void clip_rows(std::vector<double>& x, int rows, int n, double t) {
     }
 }
 
+#ifndef SEPPIA_HIP_BACKEND
+// CUDA-graph capture benchmark — excluded on HIP builds: the hip graph API
+// has a different arity (hipGraphInstantiate), and graph support is a P3.2+
+// item (debt: "graphs plain + VMM"). Current users (dflash2_kernels,
+// kernels_dense_gemv) are not registered under HIP yet.
 template <class Fn>
 inline double graph_avg_us(Stream stream, int iters, Fn&& fn) {
     for (int i = 0; i < iters; ++i) fn(i);
@@ -438,5 +453,6 @@ inline double graph_avg_us(Stream stream, int iters, Fn&& fn) {
     CUDA_CHECK(cudaGraphDestroy(graph));
     return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
 }
+#endif  // SEPPIA_HIP_BACKEND
 
 }  // namespace seppia::test::l0

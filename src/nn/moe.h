@@ -1,8 +1,15 @@
 #pragma once
 
 #include "kernels/blas/blas.h"
+#ifdef SEPPIA_HIP_BACKEND
+// HIP backend: kernel declarations come from the *_hip mirrors (same API,
+// hipStream_t signatures, LDS-safe smem_block_optin_bytes default).
+#include "kernels/moe_hip/cache.h"
+#include "kernels/moe_hip/moe.h"
+#else
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#endif
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"

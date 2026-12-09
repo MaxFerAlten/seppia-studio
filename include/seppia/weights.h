@@ -1,6 +1,13 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP backend: expert types come from the common_hip mirror (identical
+// content; keeps one definition per TU — the CUDA copy below would clash
+// with kernels/moe_hip/moe.h's include of the mirror).
+#include "kernels/common_hip/expert_types.h"
+#else
 #include "kernels/common/expert_types.h"
+#endif
 #include "seppia/types.h"
 
 #include <array>
