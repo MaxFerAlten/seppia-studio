@@ -1,11 +1,66 @@
-# The local editing machine may have NO ROCm/HIP toolchain (hp440: none —
-# all HIP builds and gates run on the .25 server; see
-# artifacts/projects/seppia-fork/tasks/hip-feasibility/PLAN.md). clangd cannot
-# resolve <hip/*> includes or HIP semantics there, so it floods HIP sources
-# with bogus errors. Suppress clangd diagnostics for HIP paths; the real gate
-# is the server build (SEPPIA_ENABLE_HIP=ON). Delete this file (or the If
-# block below) if ROCm is ever installed locally.
+# Local editor convenience config (committed: private fork, single machine).
+#
+# The editing machine (hp440) has NO CUDA and NO ROCm toolchain — every build
+# and test gate runs on the .25 server (see
+# artifacts/projects/seppia-fork/tasks/hip-feasibility/PLAN.md). clangd here
+# therefore:
+#   1. gets the project's C++ standard + include roots by hand (no local
+#      compile_commands.json — cmake is not installed on this machine), and
+#      the right language mode for .h/.cuh headers (clangd's extension-based
+#      fallback otherwise guesses Objective-C++ and parses C++20
+#      requires-clauses as errors);
+#   2. suppresses diagnostics for every source that needs the missing
+#      toolchains (HIP mirrors, CUDA originals, core/gpu CUDA+HIP glue),
+#      where local parsing is impossible by construction.
+# One YAML fragment per --- document (duplicate keys in one document are
+# dropped by clangd's YAML parser). The real compile gate is the server build
+# (SEPPIA_ENABLE_HIP=ON / CUDA=ON). Delete this file if the project is ever
+# built locally (generate a compile_commands.json there instead).
+
+CompileFlags:
+  Add:
+    - -std=c++20
+    # Mirrors the CUDA build's view for host code: seppia_models_common gets
+    # SEPPIA_HAS_CUDA=1 (CMakeLists.txt), which gates the CUDA-path includes
+    # and declarations in models/common/dflash2.h (nn/linear.h, nn/norm.h,
+    # core/cuda/*, dflash2::kernels). Without it those declarations vanish
+    # locally and host files report false "No member named" errors.
+    - -DSEPPIA_HAS_CUDA=1
+    - -DUTF8PROC_STATIC=1
+    - -I/home/mrnobody/develop/seppia-fork/seppia/include
+    - -I/home/mrnobody/develop/seppia-fork/seppia/src
+    # Third-party include roots (mirror third_party/CMakeLists.txt targets:
+    # nlohmann_json, httplib, utf8proc, stb, spdlog, jinja, webp, xgrammar).
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/cpp-httplib
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/llama-jinja
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/spdlog/include
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/libwebp/src
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/xgrammar/include
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/xgrammar/3rdparty/dlpack/include
+    # Local CUDA parse shim (see tools/clangd_cuda_stub/): resolvable
+    # <cuda_runtime.h>/<cuda_bf16.h>/... + force-included type/function
+    # stand-ins, so host code in src/nn, src/models, ... stops flooding with
+    # false errors on a machine without the CUDA toolkit.
+    - -I/home/mrnobody/develop/seppia-fork/seppia/tools/clangd_cuda_stub
+    - -include
+    - /home/mrnobody/develop/seppia-fork/seppia/tools/clangd_cuda_stub/clangd_cuda_stub.h
+---
+# .h/.cuh: force C++ header mode — without an explicit -x, clangd's fallback
+# picks Objective-C++ for .h and C++20 syntax fails under the default std.
 If:
-  PathMatch: (src/core/hip/|src/gpu/hip/|src/kernels/[A-Za-z0-9_]+_hip/|tools/hip_[A-Za-z0-9_]+\.hip)
+  PathMatch: .*\.h$|.*\.cuh$
+CompileFlags:
+  Add:
+    - -x
+    - c++-header
+---
+# --- Toolchain-dependent sources: unparseable locally; suppress everything. --
+# HIP mirrors (*_hip dirs), CUDA originals (common/blas/dense/attn/moe/gdn/
+# head/norm/rope/control kernel dirs), core+gpu CUDA/HIP glue, .cu/.hip units.
+# Patterns are full-path regexes (.* prefixes keep them working under both
+# match- and search-style PathMatch interpretation).
+If:
+  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$
 Diagnostics:
   Suppress: '*'
