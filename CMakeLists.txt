@@ -674,9 +674,13 @@ if(SEPPIA_BUILD_TESTS)
                     seppia_kernels_moe_hip seppia_gpu_hip seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp
                     seppia_kernels_moe_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp
+                    seppia_kernels_gdn_hip seppia_gpu_hip)
     target_include_directories(test_kernels_moe_experts PRIVATE
                                "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
     target_include_directories(test_kernels_moe_cache PRIVATE
+                               "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
+    target_include_directories(test_kernels_gdn PRIVATE
                                "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
   endif()
 endif()
