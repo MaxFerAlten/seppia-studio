@@ -1,21 +1,19 @@
-# Local editor convenience config (committed: private fork, single machine).
+# Local editor convenience config — LOCAL ONLY (gitignored; the committed
+# template is .clangd.example, copy it and substitute <REPO_ROOT>).
 #
-# The editing machine (hp440) has NO CUDA and NO ROCm toolchain — every build
-# and test gate runs on the .25 server (see
-# artifacts/projects/seppia-fork/tasks/hip-feasibility/PLAN.md). clangd here
-# therefore:
+# This editing machine has NO CUDA and NO ROCm toolchain — every build and
+# test gate runs on the build server. clangd here therefore:
 #   1. gets the project's C++ standard + include roots by hand (no local
-#      compile_commands.json — cmake is not installed on this machine), and
-#      the right language mode for .h/.cuh headers (clangd's extension-based
-#      fallback otherwise guesses Objective-C++ and parses C++20
-#      requires-clauses as errors);
+#      compile_commands.json), and the right language mode for .h/.cuh
+#      headers (clangd's extension-based fallback otherwise guesses
+#      Objective-C++ and parses C++20 requires-clauses as errors);
 #   2. suppresses diagnostics for every source that needs the missing
-#      toolchains (HIP mirrors, CUDA originals, core/gpu CUDA+HIP glue),
+#      toolchains (HIP mirrors, CUDA device units, core/gpu CUDA+HIP glue),
 #      where local parsing is impossible by construction.
 # One YAML fragment per --- document (duplicate keys in one document are
-# dropped by clangd's YAML parser). The real compile gate is the server build
-# (SEPPIA_ENABLE_HIP=ON / CUDA=ON). Delete this file if the project is ever
-# built locally (generate a compile_commands.json there instead).
+# dropped by clangd's YAML parser). The real compile gate is the server
+# build (SEPPIA_ENABLE_HIP=ON / CUDA=ON). If the project is ever built
+# locally, generate a compile_commands.json instead and delete this file.
 
 CompileFlags:
   Add:
@@ -38,6 +36,7 @@ CompileFlags:
     - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/libwebp/src
     - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/xgrammar/include
     - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/xgrammar/3rdparty/dlpack/include
+    - -I/home/mrnobody/develop/seppia-fork/seppia/third_party/xgrammar/3rdparty/picojson
     # Local CUDA parse shim (see tools/clangd_cuda_stub/): resolvable
     # <cuda_runtime.h>/<cuda_bf16.h>/... + force-included type/function
     # stand-ins, so host code in src/nn, src/models, ... stops flooding with
@@ -56,11 +55,14 @@ CompileFlags:
     - c++-header
 ---
 # --- Toolchain-dependent sources: unparseable locally; suppress everything. --
-# HIP mirrors (*_hip dirs), CUDA originals (common/blas/dense/attn/moe/gdn/
-# head/norm/rope/control kernel dirs), core+gpu CUDA/HIP glue, .cu/.hip units.
+# HIP mirrors (*_hip dirs), CUDA device units (.cu/.cuh under the kernel
+# dirs), core+gpu CUDA/HIP glue, .cu/.hip units anywhere, model-local
+# kernel dirs, vision kernels. Plain host headers/sources under the kernel
+# dirs are NOT suppressed — they parse with the shim above; the single
+# exception is kernels/blas/blas.cpp (CUDA library API surface).
 # Patterns are full-path regexes (.* prefixes keep them working under both
 # match- and search-style PathMatch interpretation).
 If:
-  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$
+  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$
 Diagnostics:
   Suppress: '*'

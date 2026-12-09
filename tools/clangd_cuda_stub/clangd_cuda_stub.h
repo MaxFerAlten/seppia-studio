@@ -1,17 +1,17 @@
 // LOCAL EDITOR SHIM — NOT part of any build, never included by real code.
 //
-// The editing machine (hp440) has no CUDA toolkit, so clangd cannot resolve
+// On editing machines without a CUDA toolkit, clangd cannot resolve
 // <cuda_runtime.h>/<cuda_bf16.h>. Backend-agnostic host code (src/nn,
 // src/models, src/serve, ...) still references a small CUDA type/function
-// surface transitively (seam types + a few runtime calls), which made clangd
-// flood those files with false errors. This header provides PARSE-ONLY
-// stand-ins so those files can be checked locally; it is force-included via
-// .clangd (CompileFlags.Add: -include) on this machine only.
+// surface transitively (seam types + a few runtime calls), which makes
+// clangd flood those files with false errors. This header provides
+// PARSE-ONLY stand-ins so those files can be checked locally; it is
+// force-included via .clangd (CompileFlags.Add: -include) on such machines
+// only (see .clangd.example).
 //
 // Rules:
 //  - Nothing here is ever compiled into a binary. The real compile gate is
-//    the server build (CUDA=ON / HIP=ON on .25 — see
-//    artifacts/projects/seppia-fork/tasks/hip-feasibility/PLAN.md).
+//    a build on a machine that has the toolchain (CUDA=ON / HIP=ON).
 //  - Function declarations are variadic on purpose: the goal is zero FALSE
 //    errors locally, not argument checking (the server build does that).
 //    Return types are kept truthful where host code uses the result.

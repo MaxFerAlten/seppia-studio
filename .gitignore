@@ -9,6 +9,7 @@ __pycache__/
 *.sqlite
 .DS_Store
 compile_commands.json
+.clangd
 build-*/
 work/
 results/*/*.log

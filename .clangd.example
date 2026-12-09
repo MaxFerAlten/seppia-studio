@@ -1,0 +1,74 @@
+# Editor convenience config TEMPLATE — for machines WITHOUT a CUDA/ROCm
+# toolchain (e.g. editing on one machine, building on another).
+#
+# Usage:
+#   1. Copy this file to `.clangd` next to CMakeLists.txt (it is gitignored).
+#   2. Replace every <REPO_ROOT> below with the ABSOLUTE path of this
+#      repository's root (the directory containing CMakeLists.txt).
+#
+# What it does:
+#   1. Supplies the project's C++ standard, include roots and the CUDA
+#      parse shim (tools/clangd_cuda_stub/) by hand, so backend-agnostic
+#      host code parses without a local CUDA/ROCm install;
+#   2. Suppresses diagnostics for sources that need the missing toolchains
+#      (HIP mirrors, CUDA device units, core/gpu CUDA+HIP glue), where
+#      local parsing is impossible by construction.
+#
+# If you DO have the toolchain locally, prefer a real compile database
+# instead of this file: CMAKE_EXPORT_COMPILE_COMMANDS is already ON, so
+# configure once and symlink compile_commands.json to the repo root;
+# .clangd is then not needed at all.
+# One YAML fragment per --- document (duplicate keys in one document are
+# dropped by clangd's YAML parser).
+
+CompileFlags:
+  Add:
+    - -std=c++20
+    # Mirrors the CUDA build's view for host code: seppia_models_common gets
+    # SEPPIA_HAS_CUDA=1 (CMakeLists.txt), which gates the CUDA-path includes
+    # and declarations in models/common/dflash2.h (nn/linear.h, nn/norm.h,
+    # core/cuda/*, dflash2::kernels). Without it those declarations vanish
+    # locally and host files report false "No member named" errors.
+    - -DSEPPIA_HAS_CUDA=1
+    - -DUTF8PROC_STATIC=1
+    - -I<REPO_ROOT>/include
+    - -I<REPO_ROOT>/src
+    # Third-party include roots (mirror third_party/CMakeLists.txt targets:
+    # nlohmann_json, httplib, utf8proc, stb, spdlog, jinja, webp, xgrammar).
+    - -I<REPO_ROOT>/third_party
+    - -I<REPO_ROOT>/third_party/cpp-httplib
+    - -I<REPO_ROOT>/third_party/llama-jinja
+    - -I<REPO_ROOT>/third_party/spdlog/include
+    - -I<REPO_ROOT>/third_party/libwebp/src
+    - -I<REPO_ROOT>/third_party/xgrammar/include
+    - -I<REPO_ROOT>/third_party/xgrammar/3rdparty/dlpack/include
+    - -I<REPO_ROOT>/third_party/xgrammar/3rdparty/picojson
+    # Local CUDA parse shim (see tools/clangd_cuda_stub/): resolvable
+    # <cuda_runtime.h>/<cuda_bf16.h>/... + force-included type/function
+    # stand-ins, so host code in src/nn, src/models, ... stops flooding with
+    # false errors on a machine without the CUDA toolkit.
+    - -I<REPO_ROOT>/tools/clangd_cuda_stub
+    - -include
+    - <REPO_ROOT>/tools/clangd_cuda_stub/clangd_cuda_stub.h
+---
+# .h/.cuh: force C++ header mode — without an explicit -x, clangd's fallback
+# picks Objective-C++ for .h and C++20 syntax fails under the default std.
+If:
+  PathMatch: .*\.h$|.*\.cuh$
+CompileFlags:
+  Add:
+    - -x
+    - c++-header
+---
+# --- Toolchain-dependent sources: unparseable locally; suppress everything. --
+# HIP mirrors (*_hip dirs), CUDA device units (.cu/.cuh under the kernel
+# dirs), core+gpu CUDA/HIP glue, .cu/.hip units anywhere, model-local
+# kernel dirs, vision kernels. Plain host headers/sources under the kernel
+# dirs are NOT suppressed — they parse with the shim above; the single
+# exception is kernels/blas/blas.cpp (CUDA library API surface).
+# Patterns are full-path regexes (.* prefixes keep them working under both
+# match- and search-style PathMatch interpretation).
+If:
+  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$
+Diagnostics:
+  Suppress: '*'
