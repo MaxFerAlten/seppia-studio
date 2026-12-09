@@ -19,6 +19,14 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > [!WARNING]
 > **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
 
+> [!NOTE]
+> **Fork notice — HIP/ROCm adaptation (work in progress):** this fork carries an in-progress
+> adaptation of Seppia to **AMD HIP/ROCm**, targeting **RDNA3** (`gfx1100`, e.g. RX 7900 XTX)
+> and **RDNA4** (`gfx1200`/`gfx1201`). Upstream Seppia is CUDA-only. Feasibility assessment and
+> phase-0 de-risking are complete (VMM, graphs, wave32, and hipBLASLt verified on `gfx1100`);
+> the HIP backend lands behind Seppia's existing six seams. A part-by-part roadmap is maintained
+> out-of-tree. This fork is not affiliated with or endorsed by Sfumato AI.
+
 <p align="center">
   <b>Anthropic has banned us for developing this, so we are now using Gemini Neon.</b>
 </p>
