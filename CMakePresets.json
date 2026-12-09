@@ -100,6 +100,22 @@
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
       }
+    },
+    {
+      "name": "hip",
+      "displayName": "AMD ROCm HIP — RDNA3 gfx1100 (fork port; ROCm 7.16 toolchain paths are server-specific)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/hip",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SEPPIA_ENABLE_CUDA": "OFF",
+        "SEPPIA_ENABLE_HIP": "ON",
+        "SEPPIA_BUILD_TESTS": "OFF",
+        "SEPPIA_BUILD_CLI": "OFF",
+        "CMAKE_HIP_COMPILER": "/opt/rocm-7.2.4/core-10.1/bin/amdclang++",
+        "CMAKE_PREFIX_PATH": "/opt/rocm-7.2.4/core-10.1",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1100"
+      }
     }
   ],
   "buildPresets": [
@@ -138,6 +154,10 @@
     {
       "name": "cpu-tsan",
       "configurePreset": "cpu-tsan"
+    },
+    {
+      "name": "hip",
+      "configurePreset": "hip"
     }
   ],
   "testPresets": [
@@ -207,6 +227,13 @@
         { "type": "configure", "name": "cpu-tsan" },
         { "type": "build", "name": "cpu-tsan" },
         { "type": "test", "name": "cpu-tsan" }
+      ]
+    },
+    {
+      "name": "hip",
+      "steps": [
+        { "type": "configure", "name": "hip" },
+        { "type": "build", "name": "hip" }
       ]
     }
   ]
