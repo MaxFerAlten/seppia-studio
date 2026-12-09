@@ -529,7 +529,7 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, hipStream_t st
                 int tok_n = tokens;
                 const int32_t* idx_p = idx;
                 void* kargs[] = {&idx_p, &tok_n, &exp_n, &tr_n, &rw};
-                HIP_CHECK(hipLaunchCooperativeKernel(reinterpret_cast<const void*>(reinterpret_cast<void*>(route_coop_kernel)),
+                HIP_CHECK(hipLaunchCooperativeKernel(reinterpret_cast<const void*>(route_coop_kernel),
                                                        dim3(static_cast<unsigned>(g_n)), dim3(256),
                                                        kargs, smem_bytes, stream));
                 return;

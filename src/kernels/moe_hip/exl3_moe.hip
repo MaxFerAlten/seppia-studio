@@ -5,6 +5,7 @@
 #include "kernels/common_hip/exl3_device.cuh"
 #include "kernels/common_hip/l2.cuh"
 #include "kernels/moe_hip/moe.h"
+#include "kernels/moe_hip/tc_stubs.cuh"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -17,35 +18,10 @@
 
 // ---------------------------------------------------------------------------
 // HIP phase 2: the cp.async family (cp_async16/..., commit/wait, smem_addr)
-// used by exl3 is restated ONCE in kernels/common_hip/cp_async.cuh (included
-// above; exl3_moe.hip does not include moe_device.cuh). What stays local:
-// the mma.sync/ldmatrix zero-fill stubs under !SEPPIA_HIP_ENABLE_TC (TC off;
-// the exl3 wgemm paths are not selected on HIP; phase 3 = WMMA/scalar).
+// used by exl3 is restated ONCE in kernels/common_hip/cp_async.cuh, and the
+// mma.sync/ldmatrix zero-fill stubs ONCE in kernels/moe_hip/tc_stubs.cuh
+// (both included above; exl3_moe.hip does not include moe_device.cuh).
 // ---------------------------------------------------------------------------
-namespace seppia::kernels {
-
-#if !defined(SEPPIA_HIP_ENABLE_TC)
-__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
-                                                 uint32_t b0, uint32_t b1) {
-    (void)a;
-    (void)b0;
-    (void)b1;
-    d[0] = d[1] = d[2] = d[3] = 0.0f;
-}
-__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
-                                                 const uint32_t (&b)[2]) {
-    mma_m16n8k16_f16(d, a, b[0], b[1]);
-}
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
-    (void)addr;
-    r[0] = r[1] = r[2] = r[3] = 0u;
-}
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
-    ldmatrix_x4(r, smem_addr(smem_ptr));
-}
-#endif  // SEPPIA_HIP_ENABLE_TC
-
-}  // namespace seppia::kernels
 
 namespace seppia::kernels::moe {
 namespace {

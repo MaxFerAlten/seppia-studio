@@ -558,7 +558,7 @@ __constant__ float k_e2m1_const[16] = {
 };
 
 __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ codes,
-                                     const __hip_fp8_e4m3_fnuz* __restrict__ scales,
+                                     const uint8_t* __restrict__ scales,
                                      const float* __restrict__ factor,
                                      const int32_t* __restrict__ experts,
                                      uint16_t* __restrict__ out, int64_t blocks_per_expert,
@@ -569,7 +569,11 @@ __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ codes,
     const int64_t within = b % blocks_per_expert;
     const int64_t e = experts[slot];
     const int64_t src = e * blocks_per_expert + within;
-    const float scale = static_cast<float>(scales[src]);
+    // HIP (R4 fix): decode the OCP E4M3 scale byte via the canonical fp8x path.
+    // hipify had auto-mapped __nv_fp8_e4m3 -> __hip_fp8_e4m3_fnuz, which is a
+    // DIFFERENT format (bias 8/max 240/no NaN vs OCP bias 7/max 448): normals
+    // would decode ~2x off. Raw bytes + fp8x::e4m3_to_f32 = OCP parity.
+    const float scale = fp8x::e4m3_to_f32(scales[src]);
     const float f = factor[e];
     const uint2 c = *reinterpret_cast<const uint2*>(codes + src * 8);
     const uint32_t w[2] = {c.x, c.y};
@@ -585,7 +589,7 @@ __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ codes,
     dst[1] = reinterpret_cast<const uint4*>(v)[1];
 }
 
-__global__ void dequant_mxfp8_kernel(const __hip_fp8_e4m3_fnuz* __restrict__ codes,
+__global__ void dequant_mxfp8_kernel(const uint8_t* __restrict__ codes,
                                      const uint8_t* __restrict__ scales,
                                      const int32_t* __restrict__ experts,
                                      uint16_t* __restrict__ out, int64_t blocks_per_expert,
@@ -595,16 +599,19 @@ __global__ void dequant_mxfp8_kernel(const __hip_fp8_e4m3_fnuz* __restrict__ cod
     const int64_t slot = b / blocks_per_expert;
     const int64_t within = b % blocks_per_expert;
     const int64_t src = static_cast<int64_t>(experts[slot]) * blocks_per_expert + within;
+    // MX-style 8-bit exponent byte (not fp8): integer -> float, then exp2f.
     const float s = exp2f(static_cast<float>(scales[src]) - 127.0f);
     const auto* c = reinterpret_cast<const uint4*>(codes + src * 32);
     auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         const uint4 raw = c[q];
-        const auto* f = reinterpret_cast<const __hip_fp8_e4m3_fnuz*>(&raw);
+        // HIP (R4 fix): OCP E4M3 code bytes via the canonical fp8x decoder —
+        // NOT the FNUZ struct hipify auto-mapped in (different format, ~2x off).
+        const auto* f = reinterpret_cast<const uint8_t*>(&raw);
         alignas(16) uint16_t v[16];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) v[i] = f32_to_bf16_bits(static_cast<float>(f[i]) * s);
+        for (int i = 0; i < 16; ++i) v[i] = f32_to_bf16_bits(fp8x::e4m3_to_f32(f[i]) * s);
         dst[2 * q] = reinterpret_cast<const uint4*>(v)[0];
         dst[2 * q + 1] = reinterpret_cast<const uint4*>(v)[1];
     }
@@ -741,7 +748,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         const int64_t total = static_cast<int64_t>(n) * bpe;
         dequant_nvfp4_kernel<<<static_cast<unsigned>((total + k_threads - 1) / k_threads),
                                k_threads, 0, stream>>>(
-            static_cast<const uint8_t*>(codes), static_cast<const __hip_fp8_e4m3_fnuz*>(scales), factor,
+            static_cast<const uint8_t*>(codes), static_cast<const uint8_t*>(scales), factor,
             experts, out_bf16, bpe, total);
         HIP_CHECK(hipGetLastError());
         return;
@@ -752,7 +759,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         const int64_t total = static_cast<int64_t>(n) * bpe;
         dequant_mxfp8_kernel<<<static_cast<unsigned>((total + k_threads - 1) / k_threads),
                                k_threads, 0, stream>>>(
-            static_cast<const __hip_fp8_e4m3_fnuz*>(codes), static_cast<const uint8_t*>(scales), experts,
+            static_cast<const uint8_t*>(codes), static_cast<const uint8_t*>(scales), experts,
             out_bf16, bpe, total);
         HIP_CHECK(hipGetLastError());
         return;

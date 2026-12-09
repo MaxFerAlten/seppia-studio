@@ -5,6 +5,7 @@
 #include "kernels/common_hip/convert.cuh"
 #include "kernels/common_hip/cp_async.cuh"
 #include "kernels/common_hip/dispatch.cuh"
+#include "kernels/moe_hip/tc_stubs.cuh"
 #include "kernels/common_hip/fp8x.cuh"
 #include "kernels/common_hip/l2.cuh"
 #include "kernels/common_hip/mma.cuh"
@@ -22,13 +23,11 @@
 
 // ---------------------------------------------------------------------------
 // HIP phase 2: the cp.async family (cp_async16/8/4/..., commit/wait, smem_addr,
-// swizzle_chunk) is restated ONCE in kernels/common_hip/cp_async.cuh (included
-// above; synchronous global->shared fallback, see that header for rationale).
-// What stays local here: the mma.sync/ldmatrix zero-fill stubs under
-// !SEPPIA_HIP_ENABLE_TC — common_hip/mma.cuh is an intentional stub (provides
-// NOTHING) so ungated TC call sites fail loudly. These kernels are not
-// selected on HIP (core layer reports cc=7.5 < 80/89; the 120a fast kernels
-// are behind SEPPIA_HAS_SM120A). Phase 3 = WMMA/scalar.
+// swizzle_chunk) is restated ONCE in kernels/common_hip/cp_async.cuh, and the
+// mma.sync/ldmatrix zero-fill stubs ONCE in kernels/moe_hip/tc_stubs.cuh
+// (both included above; see those headers for the rationale). common_hip/
+// mma.cuh is an intentional stub (provides NOTHING) so ungated TC call sites
+// fail loudly.
 // ---------------------------------------------------------------------------
 namespace seppia::kernels {
 
@@ -39,50 +38,6 @@ __device__ __forceinline__ __hip_bfloat162 bf16x2_splat(float x) {
     r.y = __float2bfloat16(x);
     return r;
 }
-
-#if !defined(SEPPIA_HIP_ENABLE_TC)
-// HIP phase 2 (TC off): zero-fill stubs for the mma.sync/ldmatrix wrappers.
-__device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
-                                                  uint32_t b0, uint32_t b1) {
-    (void)a;
-    (void)b0;
-    (void)b1;
-    d[0] = d[1] = d[2] = d[3] = 0.0f;
-}
-__device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
-                                                  const uint32_t (&b)[2]) {
-    mma_m16n8k16_bf16(d, a, b[0], b[1]);
-}
-__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
-                                                 uint32_t b0, uint32_t b1) {
-    (void)a;
-    (void)b0;
-    (void)b1;
-    d[0] = d[1] = d[2] = d[3] = 0.0f;
-}
-__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
-                                                 const uint32_t (&b)[2]) {
-    mma_m16n8k16_f16(d, a, b[0], b[1]);
-}
-__device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
-                                                uint32_t b0, uint32_t b1) {
-    (void)a;
-    (void)b0;
-    (void)b1;
-    d[0] = d[1] = d[2] = d[3] = 0;
-}
-__device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
-                                                const uint32_t (&b)[2]) {
-    mma_m16n8k32_s8(d, a, b[0], b[1]);
-}
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
-    (void)addr;
-    r[0] = r[1] = r[2] = r[3] = 0u;
-}
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
-    ldmatrix_x4(r, smem_addr(smem_ptr));
-}
-#endif  // SEPPIA_HIP_ENABLE_TC
 
 }  // namespace seppia::kernels
 
@@ -245,7 +200,8 @@ __device__ __forceinline__ uint32_t e2m1_lut_u8x4(float m0, float m1, float m2, 
 }
 
 // HIP: PTX rcp.approx.ftz.f32 has no AMD equivalent; IEEE division is exact
-// (rcp.approx was a faster ~1-ulp approximation). Semantics preserved.
+// (rcp.approx was a faster ~1-ulp approximation). Results may differ from the
+// CUDA original by <=1 ulp (this one is more accurate).
 __device__ __forceinline__ float rcp_approx(float x) { return 1.0f / x; }
 
 __device__ __forceinline__ uint32_t max_u8x4(uint32_t x) {

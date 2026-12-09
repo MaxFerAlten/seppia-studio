@@ -58,6 +58,18 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t u) {
     return __half22float2(*reinterpret_cast<const __half2*>(&h));
 }
 
+// Single-byte OCP E4M3 -> float, exact (same decoder as the packed paths:
+// E4M3 values are exactly representable in FP16; the 2^8 rescale is exact).
+// NaN patterns (S.1111.111) map to +-480 like the other manual decoders — the
+// encode side never produces them (CUDA's struct conversion would give NaN;
+// corrupt-data-only divergence, accepted). Use for raw scale/code bytes where
+// the CUDA original used static_cast<float>(__nv_fp8_e4m3) — never the FNUZ
+// struct (different format; see the encoder comment above).
+__device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
+    const uint32_t h2 = e4m3x2_to_f16x2(static_cast<uint32_t>(b));
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(h2 & 0xFFFFu)));
+}
+
 __device__ __forceinline__ void unpack_e4m3x4(uint32_t u, float* out) {
     const float2 lo = e4m3x2_to_f32x2(static_cast<uint16_t>(u & 0xFFFFu));
     const float2 hi = e4m3x2_to_f32x2(static_cast<uint16_t>(u >> 16));
