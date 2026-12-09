@@ -7,11 +7,22 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(SEPPIA_HIP_BACKEND)
+#include <hip/hip_runtime.h>
+#else
 struct CUstream_st;
+#endif
 
 namespace seppia {
 
+#if defined(SEPPIA_HIP_BACKEND)
+// HIP backend builds: the engine seam carries a HIP stream
+// (core/hip/stream.h OwnedStream::get() -> hipStream_t). CUDA builds keep the
+// opaque CUstream_st* forward declaration above.
+using Stream = hipStream_t;
+#else
 using Stream = CUstream_st*;
+#endif
 
 template <class Ptr>
 struct BasicDeviceSpan {

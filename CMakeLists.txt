@@ -278,11 +278,15 @@ if(SEPPIA_ENABLE_HIP)
   endif()
 
   # Phase-2 kernel mirrors (hipify-perl output + fix-ups; see tools/hipify_bulk.sh).
+  # SEPPIA_HIP_BACKEND makes the shared seam (include/seppia/types.h) resolve
+  # seppia::Stream to hipStream_t in HIP builds (CUDA builds keep CUstream_st*).
   seppia_library(seppia_kernels_common_hip src/kernels/common_hip)
   seppia_link(seppia_kernels_common_hip PUBLIC seppia_core_hip)
+  target_compile_definitions(seppia_kernels_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
   foreach(_klib dense_hip moe_hip control_hip attn_hip head_hip norm_hip rope_hip gdn_hip)
     seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common_hip seppia_core_hip)
+    target_compile_definitions(seppia_kernels_${_klib} PUBLIC SEPPIA_HIP_BACKEND=1)
   endforeach()
 endif()
 
