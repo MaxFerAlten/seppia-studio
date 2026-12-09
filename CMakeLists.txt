@@ -276,6 +276,14 @@ if(SEPPIA_ENABLE_HIP)
     target_link_libraries(hip_facts_probe PRIVATE seppia_gpu_hip)
     seppia_apply_warnings(hip_facts_probe)
   endif()
+
+  # Phase-2 kernel mirrors (hipify-perl output + fix-ups; see tools/hipify_bulk.sh).
+  seppia_library(seppia_kernels_common_hip src/kernels/common_hip)
+  seppia_link(seppia_kernels_common_hip PUBLIC seppia_core_hip)
+  foreach(_klib dense_hip moe_hip control_hip attn_hip head_hip norm_hip rope_hip gdn_hip)
+    seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
+    seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common_hip seppia_core_hip)
+  endforeach()
 endif()
 
 if(SEPPIA_ENABLE_CUDA)
