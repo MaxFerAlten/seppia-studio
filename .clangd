@@ -1,0 +1,11 @@
+# The local editing machine may have NO ROCm/HIP toolchain (hp440: none —
+# all HIP builds and gates run on the .25 server; see
+# artifacts/projects/seppia-fork/tasks/hip-feasibility/PLAN.md). clangd cannot
+# resolve <hip/*> includes or HIP semantics there, so it floods HIP sources
+# with bogus errors. Suppress clangd diagnostics for HIP paths; the real gate
+# is the server build (SEPPIA_ENABLE_HIP=ON). Delete this file (or the If
+# block below) if ROCm is ever installed locally.
+If:
+  PathMatch: (src/core/hip/|src/gpu/hip/|src/kernels/[A-Za-z0-9_]+_hip/|tools/hip_[A-Za-z0-9_]+\.hip)
+Diagnostics:
+  Suppress: '*'
