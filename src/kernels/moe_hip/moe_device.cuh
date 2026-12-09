@@ -199,9 +199,10 @@ __device__ __forceinline__ uint32_t e2m1_lut_u8x4(float m0, float m1, float m2, 
     return prmt(prmt(u0, u1, 0x0040u), prmt(u2, u3, 0x0040u), 0x5410u);
 }
 
-// HIP: PTX rcp.approx.ftz.f32 has no AMD equivalent; IEEE division is exact
-// (rcp.approx was a faster ~1-ulp approximation). Results may differ from the
-// CUDA original by <=1 ulp (this one is more accurate).
+// HIP: PTX rcp.approx.ftz.f32 has no AMD equivalent; fall back to IEEE
+// division, which is correctly rounded (<=0.5 ulp), where rcp.approx was a
+// faster ~1-ulp approximation. Results may still differ slightly from the
+// CUDA original.
 __device__ __forceinline__ float rcp_approx(float x) { return 1.0f / x; }
 
 __device__ __forceinline__ uint32_t max_u8x4(uint32_t x) {
