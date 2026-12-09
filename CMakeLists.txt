@@ -676,11 +676,26 @@ if(SEPPIA_BUILD_TESTS)
                     seppia_kernels_moe_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp
                     seppia_kernels_gdn_hip seppia_gpu_hip)
-    target_include_directories(test_kernels_moe_experts PRIVATE
-                               "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
-    target_include_directories(test_kernels_moe_cache PRIVATE
-                               "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
-    target_include_directories(test_kernels_gdn PRIVATE
-                               "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
+    seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp
+                    seppia_kernels_dense_hip seppia_gpu_hip seppia_models_common_host)
+    seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_attn_prefill tests/l0/kernels_attn_prefill.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_gqa_qsa tests/l0/kernels_gqa_qsa.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp
+                    seppia_kernels_dense_hip seppia_kernels_moe_hip seppia_kernels_attn_hip
+                    seppia_gpu_hip seppia_models_common_host)
+    seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp
+                    seppia_kernels_head_hip seppia_kernels_dense_hip seppia_gpu_hip)
+    foreach(_t kernels_moe_experts kernels_moe_cache kernels_gdn kernels_dense_gemv
+               kernels_attn_decode kernels_attn_lb kernels_attn_prefill kernels_gqa_qsa
+               kernels_bitlock kernels_pruned_unembed)
+      target_include_directories(test_${_t} PRIVATE
+                                 "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
+    endforeach()
   endif()
 endif()

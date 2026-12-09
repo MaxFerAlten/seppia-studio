@@ -11,6 +11,7 @@
 //     names __bfloat162float/__half2float).
 // Test-local by design: production code uses core/hip directly.
 #include "core/hip/check.h"
+#include "core/hip/graph.h"
 #include "core/hip/memory.h"
 #include "core/hip/stream.h"
 
@@ -24,6 +25,8 @@
 
 namespace seppia::cuda {
 using hip::DeviceBuffer;
+using hip::Event;
+using hip::Graph;
 using hip::MappedHost;
 using hip::OwnedStream;
 using hip::check;

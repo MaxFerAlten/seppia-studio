@@ -1,10 +1,18 @@
 #include "l0_common.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/graph.h"
+#include "core/host/safetensors.h"
+#include "kernels/dense_hip/dense.h"
+#include "kernels/head_hip/head.h"
+#include "kernels/head_hip/pruned_unembed.h"
+#else
 #include "core/cuda/graph.h"
 #include "core/host/safetensors.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
+#endif
 #include "models/inkling2/arch.h"
 
 #include <cuda_runtime.h>

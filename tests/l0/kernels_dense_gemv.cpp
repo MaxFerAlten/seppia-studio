@@ -1,7 +1,13 @@
 #include "l0_common.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/host/check.h"  // SEPPIA_CHECK for the bench fail-loud below
+#include "kernels/common_hip/quant_blocks.cuh"
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
+#endif
 #include "models/common/nvfp4_reorder.h"
 
 #include <algorithm>
@@ -1467,6 +1473,9 @@ std::size_t dense_bytes(weights::DenseFormat fmt, int rows, int cols) {
     }
 }
 
+#ifndef SEPPIA_HIP_BACKEND
+// HIP: the bench measures through CUDA graph capture (graph_avg_us is
+// excluded on HIP); the correctness path below does not need it.
 void run_gemv_bench(const GpuContext& ctx) {
     using F = weights::DenseFormat;
     const Stream s = ctx.stream.get();
@@ -1578,6 +1587,7 @@ void run_gemv_bench(const GpuContext& ctx) {
         }
     }
 }
+#endif  // SEPPIA_HIP_BACKEND
 
 }  // namespace
 
@@ -1587,8 +1597,14 @@ int main() {
         GpuContext ctx;
         if (const char* env = std::getenv("SEPPIA_GEMV_BENCH");
             env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+#ifdef SEPPIA_HIP_BACKEND
+            // The gemv bench measures through CUDA graph capture; graphs are
+            // a P3.2+ item on HIP. Fail loud instead of benching silently.
+            SEPPIA_CHECK(false, "SEPPIA_GEMV_BENCH uses CUDA graphs (not supported on HIP yet)");
+#else
             run_gemv_bench(ctx);
             return;
+#endif
         }
         Rng rng(20261201);
         bool ok = true;

@@ -1,7 +1,11 @@
 #include "l0_common.h"
 #include "tq_tables.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/attn.h"
+#else
 #include "kernels/attn/attn.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
