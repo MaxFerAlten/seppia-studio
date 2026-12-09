@@ -1,5 +1,6 @@
-#include "hip/hip_runtime.h"
 #pragma once
+
+#include "hip/hip_runtime.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime_api.h>
