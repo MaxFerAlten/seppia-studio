@@ -40,12 +40,16 @@ Facts read(int device_index) {
     f.cc_major = hip::k_gfx1100_cc_major;
     f.cc_minor = hip::k_gfx1100_cc_minor;
 
-    // TODO(verify): phase-0 saw attribute MultiprocessorCount=48 vs rocminfo
-    // 96 CU on gfx1100; confirm prop.multiProcessorCount and the trusted source.
+    // Verified on gfx1100 (hip_facts_probe, ROCm 7.16): HIP reports the engine
+    // count here — 48 = 96 CU / 2 (kfd: simd_count=192, simd_per_cu=2; an engine
+    // is 2 CU = 4 SIMD = 128 lanes = 2048 threads). The occupancy API shares
+    // this unit, so facts.sms pairs consistently with cached_occupancy_blocks
+    // (sms x blocks_per_engine = total block slots). rocminfo's 96 counts CUs.
     f.sms = prop.multiProcessorCount;
 
-    // TODO(verify): AMD semantics/units of sharedMemPerBlockOptin, l2CacheSize
-    // (Infinity Cache vs L2) and clockRate against the phase-0 LDS figures.
+    // Verified on gfx1100: sharedMemPerBlock/Optin = 64 KiB, per-SM = 128 KiB,
+    // l2CacheSize = 6 MiB (the real L2; the 96 MB Infinity Cache is not
+    // reported), clockRate = 2.526 GHz core.
     f.smem_per_sm_bytes = static_cast<int>(prop.sharedMemPerMultiprocessor);
     f.smem_block_bytes = static_cast<int>(prop.sharedMemPerBlock);
     f.smem_block_optin_bytes = static_cast<int>(prop.sharedMemPerBlockOptin);
@@ -57,8 +61,13 @@ Facts read(int device_index) {
     const int mem_clock_khz = prop.memoryClockRate;
     const int bus_width_bits = prop.memoryBusWidth;
     if (mem_clock_khz > 0 && bus_width_bits > 0) {
-        // TODO(verify): the *2 factor assumes CUDA-style GDDR clock doubling.
-        f.mem_bw_gbps = (static_cast<std::size_t>(mem_clock_khz) * 2ULL *
+        // Calibrated on gfx1100/ROCm 7.16 (hip_facts_probe): memoryClockRate is
+        // reported at half the GDDR6 transfer clock (1249 MHz vs the 2.5 GHz
+        // effective), so the factor is 16, not the CUDA-style 2:
+        // 1249 MHz x 16 x 384 bit / 8 = 959 GB/s ~= the 960 GB/s spec.
+        // TODO(phase-3): re-verify the factor for RDNA4/GDDR7 and prefer an
+        // empirical bandwidth measurement once a benchmark window exists.
+        f.mem_bw_gbps = (static_cast<std::size_t>(mem_clock_khz) * 16ULL *
                          static_cast<std::size_t>(bus_width_bits) / 8ULL) /
                         1000000ULL;
     }

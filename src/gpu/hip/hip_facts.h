@@ -12,7 +12,11 @@ namespace seppia::gpu::hip {
 // preset, keeping default_paths()/is_supported() on the conservative set
 // (atomic_reduce, cuda_core, split_k, bf16_dequant, heuristic, whole_chunk,
 // non_coop, l2 off, pdl off).
-// TODO(verify): what hipDeviceProp_t.major/minor report on gfx1100; revisit for RDNA4.
+// Verified on gfx1100 (hip_facts_probe, ROCm 7.16): hipDeviceProp_t.major/minor
+// report 11.0 — ROCm's gfx-series mapping, NOT a CUDA compute capability.
+// Used raw it would give cc()=110 >= 90 and wrongly enable the CC90+ paths
+// (fused_persistent etc.), so this pseudo-CC override is load-bearing.
+// Revisit for RDNA4 (gfx12xx).
 constexpr int k_gfx1100_cc_major = 7;
 constexpr int k_gfx1100_cc_minor = 5;
 

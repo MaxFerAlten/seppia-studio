@@ -265,6 +265,17 @@ if(SEPPIA_ENABLE_HIP)
   seppia_link(seppia_gpu_hip PUBLIC seppia_gpu_host seppia_core_hip hip::device)
   seppia_library(seppia_kernels_blas_hip src/kernels/blas_hip)
   seppia_link(seppia_kernels_blas_hip PUBLIC seppia_core_hip hip::device)
+
+  # P1.2 test gate: facts probe executable (attribute queries only, no allocations).
+  if(NOT WIN32)
+    add_executable(hip_facts_probe tools/hip_facts_probe.hip)
+    target_include_directories(hip_facts_probe PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    target_link_libraries(hip_facts_probe PRIVATE seppia_gpu_hip)
+    seppia_apply_warnings(hip_facts_probe)
+  endif()
 endif()
 
 if(SEPPIA_ENABLE_CUDA)
