@@ -52,7 +52,7 @@ if(SEPPIA_ENABLE_HIP)
       list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}")
     endif()
   endif()
-  if(NOT DEFINED CMAKE_PROGRAM_PATH)
+  if(NOT DEFINED CMAKE_PROGRAM_PATH AND DEFINED ENV{ROCM_PATH})
     # HIP compiler search paths (hipcc / amdclang++) for both layouts.
     if(EXISTS "$ENV{ROCM_PATH}/core/bin")
       list(APPEND CMAKE_PROGRAM_PATH "$ENV{ROCM_PATH}/core/bin")
