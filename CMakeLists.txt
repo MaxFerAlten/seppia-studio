@@ -38,6 +38,29 @@ if(SEPPIA_ENABLE_CUDA)
 endif()
 
 if(SEPPIA_ENABLE_HIP)
+  # ROCm layout discovery — no hardcoded toolchain paths in presets/CI:
+  #  - standard env var ROCM_PATH (set by ROCm packages / setenv.sh; /opt/rocm);
+  #  - ROCm 7.2+ moved compiler + runtime libs into a versioned "core"
+  #    component ($ROCM_PATH/core-X.Y, alternatives-managed via
+  #    $ROCM_PATH/core); classic layouts (<= 7.1) keep everything under
+  #    $ROCM_PATH directly. Both are covered below.
+  # An explicit -DCMAKE_PREFIX_PATH / -DCMAKE_HIP_COMPILER always wins.
+  if(NOT DEFINED CMAKE_PREFIX_PATH AND DEFINED ENV{ROCM_PATH})
+    if(EXISTS "$ENV{ROCM_PATH}/core/lib/cmake/hip")
+      list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}/core")
+    else()
+      list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}")
+    endif()
+  endif()
+  if(NOT DEFINED CMAKE_PROGRAM_PATH)
+    # HIP compiler search paths (hipcc / amdclang++) for both layouts.
+    if(EXISTS "$ENV{ROCM_PATH}/core/bin")
+      list(APPEND CMAKE_PROGRAM_PATH "$ENV{ROCM_PATH}/core/bin")
+    endif()
+    if(EXISTS "$ENV{ROCM_PATH}/bin")
+      list(APPEND CMAKE_PROGRAM_PATH "$ENV{ROCM_PATH}/bin")
+    endif()
+  endif()
   enable_language(HIP)
   set(CMAKE_HIP_STANDARD 20)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)

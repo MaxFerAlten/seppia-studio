@@ -102,18 +102,16 @@
       }
     },
     {
-      "name": "hip",
-      "displayName": "AMD ROCm HIP — RDNA3 gfx1100 (fork port; ROCm 7.16 toolchain paths are server-specific)",
+      "name": "gfx1100",
+      "displayName": "AMD ROCm HIP — RDNA3 gfx1100 (ROCM_PATH env; toolchain auto-discovered)",
       "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/hip",
+      "binaryDir": "${sourceDir}/build/gfx1100",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "SEPPIA_ENABLE_CUDA": "OFF",
         "SEPPIA_ENABLE_HIP": "ON",
-        "SEPPIA_BUILD_TESTS": "OFF",
+        "SEPPIA_BUILD_TESTS": "ON",
         "SEPPIA_BUILD_CLI": "OFF",
-        "CMAKE_HIP_COMPILER": "/opt/rocm-7.2.4/core-10.1/bin/amdclang++",
-        "CMAKE_PREFIX_PATH": "/opt/rocm-7.2.4/core-10.1",
         "CMAKE_HIP_ARCHITECTURES": "gfx1100"
       }
     }
@@ -156,8 +154,8 @@
       "configurePreset": "cpu-tsan"
     },
     {
-      "name": "hip",
-      "configurePreset": "hip"
+      "name": "gfx1100",
+      "configurePreset": "gfx1100"
     }
   ],
   "testPresets": [
@@ -194,6 +192,18 @@
       "name": "cpu-tsan",
       "inherits": "cpu-tests",
       "configurePreset": "cpu-tsan"
+    },
+    {
+      "name": "gfx1100",
+      "configurePreset": "gfx1100",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
     }
   ],
   "workflowPresets": [
@@ -230,10 +240,11 @@
       ]
     },
     {
-      "name": "hip",
+      "name": "gfx1100",
       "steps": [
-        { "type": "configure", "name": "hip" },
-        { "type": "build", "name": "hip" }
+        { "type": "configure", "name": "gfx1100" },
+        { "type": "build", "name": "gfx1100" },
+        { "type": "test", "name": "gfx1100" }
       ]
     }
   ]
