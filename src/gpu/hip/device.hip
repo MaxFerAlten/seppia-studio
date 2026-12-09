@@ -1,0 +1,93 @@
+#include "seppia/gpu.h"
+
+#include "core/hip/check.h"
+#include "core/host/os.h"
+#include "gpu/hip/hip_facts.h"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace seppia::gpu {
+
+Facts read(int device_index) {
+    // TODO(verify): versioned soname (libamdhip64.so.N) for the host distro.
+    static const bool has_runtime =
+        os::open_library({"amdhip64.dll", "libamdhip64.so"}) != nullptr;
+    if (!has_runtime) throw std::runtime_error("gpu::read: AMD HIP runtime not found");
+    int count = 0;
+    HIP_CHECK(hipGetDeviceCount(&count));
+    if (count <= 0) throw std::runtime_error("gpu::read: no HIP devices available");
+    if (device_index < 0 || device_index >= count) {
+        throw std::invalid_argument("gpu::read: device index " + std::to_string(device_index) +
+                                    " out of range [0, " + std::to_string(count) + ")");
+    }
+    HIP_CHECK(hipSetDevice(device_index));
+
+    hipDeviceProp_t prop{};
+    HIP_CHECK(hipGetDeviceProperties(&prop, device_index));
+
+    Facts f{};
+    const std::size_t name_len = std::min(std::strlen(prop.name), f.name.size() - 1);
+    std::memcpy(f.name.data(), prop.name, name_len);
+    f.name[name_len] = '\0';
+
+    // gfx1100 has no CUDA compute capability; the pseudo-CC keeps the shared
+    // seams on their conservative branches (see hip_facts.h).
+    f.cc_major = hip::k_gfx1100_cc_major;
+    f.cc_minor = hip::k_gfx1100_cc_minor;
+
+    // TODO(verify): phase-0 saw attribute MultiprocessorCount=48 vs rocminfo
+    // 96 CU on gfx1100; confirm prop.multiProcessorCount and the trusted source.
+    f.sms = prop.multiProcessorCount;
+
+    // TODO(verify): AMD semantics/units of sharedMemPerBlockOptin, l2CacheSize
+    // (Infinity Cache vs L2) and clockRate against the phase-0 LDS figures.
+    f.smem_per_sm_bytes = static_cast<int>(prop.sharedMemPerMultiprocessor);
+    f.smem_block_bytes = static_cast<int>(prop.sharedMemPerBlock);
+    f.smem_block_optin_bytes = static_cast<int>(prop.sharedMemPerBlockOptin);
+
+    if (prop.clockRate > 0) {
+        f.sm_clock_khz = prop.clockRate;
+    }
+
+    const int mem_clock_khz = prop.memoryClockRate;
+    const int bus_width_bits = prop.memoryBusWidth;
+    if (mem_clock_khz > 0 && bus_width_bits > 0) {
+        // TODO(verify): the *2 factor assumes CUDA-style GDDR clock doubling.
+        f.mem_bw_gbps = (static_cast<std::size_t>(mem_clock_khz) * 2ULL *
+                         static_cast<std::size_t>(bus_width_bits) / 8ULL) /
+                        1000000ULL;
+    }
+
+    f.l2_bytes = prop.l2CacheSize > 0 ? static_cast<std::size_t>(prop.l2CacheSize) : 0;
+    f.vram_bytes = prop.totalGlobalMem;
+
+    // TODO(verify): version encoding vs the CUDA scheme these fields assume
+    // (major*1000 + minor*10), hipDriverGetVersion availability in ROCm 7.16,
+    // and HIP_VERSION_* visibility via <hip/hip_runtime.h>.
+    HIP_CHECK(hipRuntimeGetVersion(&f.cuda_runtime_version));
+    HIP_CHECK(hipDriverGetVersion(&f.cuda_driver_version));
+
+#if defined(HIP_VERSION_MAJOR) && defined(HIP_VERSION_MINOR)
+    f.cuda_toolkit_version = HIP_VERSION_MAJOR * 1000 + HIP_VERSION_MINOR * 10;
+#endif
+
+    // gfx1100 phase-0 verified (ROCm 7.16): the CUDA-only features are not
+    // ported; L2-hint kernels are CUDA-only and seppia_gpu_hip does not link them.
+    f.has_fp8 = false;
+    f.has_clusters = false;
+    f.has_pdl = false;
+    f.has_l2_hints_compiled = false;
+    f.has_l2_evict_first = false;
+    f.has_coop_launch = false;
+    f.has_graph_conditionals = false;
+    f.has_block_scaled_mma = false;
+
+    return f;
+}
+
+}  // namespace seppia::gpu
