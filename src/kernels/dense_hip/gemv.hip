@@ -2444,10 +2444,20 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
     }
 #else
     } else {
-        // HIP phase 2: native bf16/fp8/int8 GEMV with m >= 2 has no software path in
-        // this dispatch (the CUDA original routes it to the TC kernel); fail loudly
-        // instead of emitting zeros. Phase-3: WMMA/scalar port or core-side routing.
-        SEPPIA_CHECK(false, "dense: native m>=2 GEMV requires tensor cores (HIP phase 2: TC off)");
+        // HIP phase 2: TC is off for dense native formats. Route both m == 1 with a
+        // non-vec Block (0) and m >= 2 to the software vec path: gemv_vec_kernel is
+        // templated on M and accumulates all M rows (acc[M], x + m*K via vec_k_accum),
+        // so it is numerically correct; CUDA picks the TC kernel here only for speed.
+        // Block == 0 comes from run_gemv's K-only dispatch table (K in 4096..10240);
+        // every such K is a multiple of 256, so a 256-thread fallback block keeps the
+        // kernel's K % (k_epc * Lanes) == 0 invariant.
+        constexpr int k_epc = (k_f == weights::DenseFormat::bf16) ? 8 : 16;
+        constexpr int k_t = (k_f == weights::DenseFormat::bf16) ? 32 : 16;
+        constexpr int k_blk = (Block > 0) ? Block : 256;
+        static_assert(Block > 0 || K % (k_epc * k_t) == 0,
+                      "dense: native m>=2 GEMV with Block==0 needs K divisible by k_epc*Lanes");
+        launch_vec<k_f, K, k_m, k_t, k_blk, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc, epi,
+                                                               rm);
     }
 #endif
 }
