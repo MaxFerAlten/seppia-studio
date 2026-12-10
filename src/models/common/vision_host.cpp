@@ -1,12 +1,26 @@
 #include "models/common/vision_host.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+// HIP backend (P3.2d seam): alias the cuda:: core types onto their hip::
+// mirrors (WeightStorage/LayerStreamer member types come from vision_host.h,
+// which carries the same alias).
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 #include "core/cuda/check.h"
+#endif
 #include "core/host/check.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -68,13 +82,23 @@ std::byte* WeightStorage::alloc_host(std::size_t bytes, const char* note_reason,
 bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_bytes) {
     std::size_t free_bytes = 0;
     std::size_t total_vram = 0;
+#ifdef SEPPIA_HIP_BACKEND
+    if (hipMemGetInfo(&free_bytes, &total_vram) != hipSuccess ||
+        free_bytes <= total_bytes + headroom_bytes) {
+#else
     if (cudaMemGetInfo(&free_bytes, &total_vram) != cudaSuccess ||
         free_bytes <= total_bytes + headroom_bytes) {
+#endif
         return false;
     }
     cuda::DeviceBuffer dev(total_bytes);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(dev.data(), host_base(), total_bytes, hipMemcpyHostToDevice,
+                             stream));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dev.data(), host_base(), total_bytes, cudaMemcpyHostToDevice,
                                stream));
+#endif
     cuda::sync_setup(stream);
     device_resident = std::move(dev);
     host_pinned = cuda::PinnedHost{};
@@ -94,11 +118,21 @@ void LayerStreamer::begin_prologue_and_layer0(const WeightStorage& st, std::byte
                                               std::size_t layer_stride_bytes,
                                               Stream compute_stream) {
     if (st.is_resident()) return;
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(slot_pro, st.host_base() + pro_off, pro_bytes,
+                             hipMemcpyHostToDevice, copy_stream_.get()));
+#else
     CUDA_CHECK(cudaMemcpyAsync(slot_pro, st.host_base() + pro_off, pro_bytes,
                                cudaMemcpyHostToDevice, copy_stream_.get()));
+#endif
     h2d_done_[1].record(copy_stream_.get());
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(slot_l0, st.host_base() + layers_off, layer_stride_bytes,
+                             hipMemcpyHostToDevice, copy_stream_.get()));
+#else
     CUDA_CHECK(cudaMemcpyAsync(slot_l0, st.host_base() + layers_off, layer_stride_bytes,
                                cudaMemcpyHostToDevice, copy_stream_.get()));
+#endif
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[1].wait(compute_stream);
 }
@@ -118,10 +152,17 @@ const std::byte* LayerStreamer::acquire_layer(const WeightStorage& st, int i, in
     const int nxt = cur ^ 1;
     if (i + 1 < num_layers) {
         compute_done_[nxt].wait(copy_stream_.get());
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(
+            slots[nxt],
+            st.host_base() + layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes,
+            layer_stride_bytes, hipMemcpyHostToDevice, copy_stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(
             slots[nxt],
             st.host_base() + layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes,
             layer_stride_bytes, cudaMemcpyHostToDevice, copy_stream_.get()));
+#endif
         h2d_done_[nxt].record(copy_stream_.get());
     }
     h2d_done_[cur].wait(compute_stream);
@@ -137,8 +178,13 @@ const std::byte* LayerStreamer::acquire_epilogue(const WeightStorage& st, int nu
                                                  std::size_t ep_bytes, Stream compute_stream) {
     if (st.is_resident()) return st.resident_base() + ep_off;
     compute_done_[(num_layers - 1) & 1].wait(copy_stream_.get());
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(stage_base, st.host_base() + ep_off, ep_bytes,
+                             hipMemcpyHostToDevice, copy_stream_.get()));
+#else
     CUDA_CHECK(cudaMemcpyAsync(stage_base, st.host_base() + ep_off, ep_bytes,
                                cudaMemcpyHostToDevice, copy_stream_.get()));
+#endif
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[0].wait(compute_stream);
     return stage_base;

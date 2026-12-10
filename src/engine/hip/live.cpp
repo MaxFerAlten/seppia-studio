@@ -171,9 +171,24 @@ class LiveEngine final : public Engine {
         if (use_native_mtp) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
         } else {
+#ifdef SEPPIA_HIP_BACKEND
+            // HIP backend (P3.2d): draft::make dispatches to the inkling2/dflash2
+            // GPU libraries (dspark.cpp), which are not ported (gated families).
+            // Fail loud for any non-none kind instead of linking them; kind==none
+            // simply leaves no drafter. Native MTP fails louder in
+            // make_mtp_drafter() (stage-1 gate).
+            if (drafter_kind != draft::Kind::none) {
+                throw std::runtime_error("drafter kind '" +
+                                         std::string(draft::name_of(drafter_kind)) +
+                                         "' is not supported on the HIP backend yet "
+                                         "(dflash2/dspark/inkling2 kernels pending)");
+            }
+            drafter_ = nullptr;
+#else
             drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, draft_ctx, runtime_->stream());
+#endif
         }
         runtime_->bind_drafter(drafter_.get());
 

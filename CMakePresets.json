@@ -111,7 +111,7 @@
         "SEPPIA_ENABLE_CUDA": "OFF",
         "SEPPIA_ENABLE_HIP": "ON",
         "SEPPIA_BUILD_TESTS": "ON",
-        "SEPPIA_BUILD_CLI": "OFF",
+        "SEPPIA_BUILD_CLI": "ON",
         "CMAKE_HIP_ARCHITECTURES": "gfx1100"
       }
     }

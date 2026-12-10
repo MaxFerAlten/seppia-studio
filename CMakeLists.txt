@@ -69,6 +69,11 @@ if(SEPPIA_ENABLE_HIP)
     set(CMAKE_HIP_ARCHITECTURES gfx1100)
   endif()
   find_package(hip REQUIRED)
+  # blas_hip needs hipBLASLt — the ROCm mirror of CUDA's cublasLt (which the
+  # CUDA seppia_kernels_blas links as CUDA::cublasLt). The package ships the
+  # roc::hipblaslt imported target; $ROCM_PATH/core is already on
+  # CMAKE_PREFIX_PATH via the discovery block above.
+  find_package(hipblaslt REQUIRED)
   # ROCm's hip-config-amd.cmake appends SHELL:-x hip to hip::device's
   # INTERFACE_COMPILE_OPTIONS, gated on COMPILE_LANGUAGE:CXX. The *_hip
   # libraries carry no CXX sources (their .hip units get -x hip from CMake's
@@ -304,7 +309,10 @@ if(SEPPIA_ENABLE_HIP)
   seppia_library(seppia_gpu_hip src/gpu/hip)
   seppia_link(seppia_gpu_hip PUBLIC seppia_gpu_host seppia_core_hip hip::device)
   seppia_library(seppia_kernels_blas_hip src/kernels/blas_hip)
-  seppia_link(seppia_kernels_blas_hip PUBLIC seppia_core_hip hip::device)
+  # roc::hipblaslt mirrors the CUDA block's CUDA::cublasLt on seppia_kernels_blas:
+  # blas.hip run_gemm calls the hipBLASLt API (symbols stay undefined in the
+  # static lib until an executable links them).
+  seppia_link(seppia_kernels_blas_hip PUBLIC seppia_core_hip hip::device roc::hipblaslt)
   # Same seam define as the other kernel libs: blas.h/blas.hip use seppia::Stream;
   # without it this TU would mangle CUstream_st* while every other HIP TU sees
   # hipStream_t (undefined reference at the phase-3 engine link).
@@ -340,15 +348,20 @@ if(SEPPIA_ENABLE_HIP)
   # executable + tier_hip + dflash2 land in P3.2d. SEPPIA_BUILD_CLI stays OFF
   # until the seppia target links.
 
-  # P3.2a: engine HIP glue (static library). Compiles against the host/gpu/core
-  # HIP headers now; links seppia_model_qwen4_hip (P3.2c) + tier_hip (P3.2d)
-  # later. SEPPIA_HIP_BACKEND=1 makes the shared seam (include/seppia/types.h)
+  # P3.2a: engine HIP glue (static library). P3.2d completes the link closure:
+  # tier_hip + models_common_hip + model_qwen4_hip (mirrors the CUDA
+  # seppia_engine_cuda block; inkling2 stays gated — engine_host already
+  # carries inkling2_host, which provides edit::parse for the edit_hip.cpp
+  # shim). SEPPIA_HIP_BACKEND=1 makes the shared seam (include/seppia/types.h)
   # resolve seppia::Stream to hipStream_t for these TUs, matching the kernel libs.
   seppia_library(seppia_engine_hip src/engine/hip)
   seppia_link(seppia_engine_hip PUBLIC
     seppia_engine_host
     seppia_gpu_hip
     seppia_core_hip
+    seppia_tier_hip
+    seppia_models_common_hip
+    seppia_model_qwen4_hip
   )
   target_compile_definitions(seppia_engine_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
@@ -371,6 +384,26 @@ if(SEPPIA_ENABLE_HIP)
   )
   target_compile_definitions(seppia_nn_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
+  # P3.2d: models/common HIP mirror. Stands in for the unported CUDA
+  # seppia_models_common: vision_host.cpp (streamed vision-tower weight
+  # staging, #ifdef-seamed for both backends) + edit_hip.cpp (shim providing
+  # seppia::edit::load on HIP, copied from the CUDA-only inkling2 TU).
+  # dflash2 stays out: its only closure entry was draft::make, gated in
+  # engine/hip/live.cpp.
+  seppia_static_library(seppia_models_common_hip
+    src/models/common/vision_host.cpp
+    src/models/common/edit_hip.cpp
+  )
+  seppia_link(seppia_models_common_hip PUBLIC seppia_core_hip seppia_models_common_host)
+  target_compile_definitions(seppia_models_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2d: tier HIP mirror (KV parking). Port of tier/cuda (make.cpp /
+  # host_ram.cpp / internal.h): the CudaDisk wrapper becomes HipDisk over the
+  # portable tier/host disk store; the cuda:: helpers resolve via core/hip.
+  seppia_library(seppia_tier_hip src/tier/hip)
+  seppia_link(seppia_tier_hip PUBLIC seppia_tier_host seppia_core_hip)
+  target_compile_definitions(seppia_tier_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
   # P3.2c: qwen4 model HIP mirror. Same shared sources as the CUDA
   # seppia_model_qwen4 (mtp/qwen4/qwen4_forward/qwen4_load/qwen4_spec/vision),
   # with qwen4_kernels.hip as the HIP port of qwen4_kernels.cu (the .cu stays
@@ -383,7 +416,8 @@ if(SEPPIA_ENABLE_HIP)
   # (#else branches). Link list mirrors the CUDA block: gdn + control kernels
   # are listed explicitly because nn does not carry them (same as CUDA
   # seppia_nn); models_common_host (registry/qcache/suffix/nvfp4_reorder/
-  # dflash2_host) stands in for the unported seppia_models_common GPU lib.
+  # dflash2_host) + models_common_hip (vision_host/edit_hip for the vision.cpp
+  # vh:: symbols) stand in for the unported seppia_models_common GPU lib.
   # Static-lib stage: the final executable link lands with the CLI (P3.2d).
   seppia_static_library(seppia_model_qwen4_hip
     src/models/qwen4/mtp.cpp
@@ -397,11 +431,43 @@ if(SEPPIA_ENABLE_HIP)
   seppia_link(seppia_model_qwen4_hip PUBLIC
     seppia_model_qwen4_host
     seppia_models_common_host
+    seppia_models_common_hip
     seppia_nn_hip
     seppia_kernels_gdn_hip
     seppia_kernels_control_hip
   )
   target_compile_definitions(seppia_model_qwen4_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2d: CLI executable mirror of the CUDA block below. The cli/*.cpp sources
+  # are backend-neutral (they compiled unmodified on the HIP link probe); the
+  # link closure rides on seppia_engine_hip (which now carries tier_hip +
+  # models_common_hip + model_qwen4_hip).
+  if(SEPPIA_BUILD_CLI)
+    file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
+    if(_seppia_cli_sources)
+      add_executable(seppia ${_seppia_cli_sources})
+      target_include_directories(seppia PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      target_link_libraries(seppia PRIVATE
+        seppia_serve
+        seppia_text
+        seppia_image
+        seppia_engine_hip
+      )
+      if(WIN32)
+        target_link_libraries(seppia PRIVATE ws2_32)
+      elseif(UNIX AND NOT APPLE)
+        set_target_properties(seppia PROPERTIES
+          BUILD_RPATH "$ORIGIN"
+          INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
+        )
+      endif()
+      seppia_apply_warnings(seppia)
+      install(TARGETS seppia RUNTIME DESTINATION bin)
+    endif()
+  endif()
 endif()
 
 if(SEPPIA_ENABLE_CUDA)
