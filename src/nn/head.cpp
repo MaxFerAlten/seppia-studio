@@ -1,6 +1,10 @@
 #include "nn/head.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
 #include "nn/nn_internal.h"
 
 #include <stdexcept>

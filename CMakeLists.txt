@@ -350,6 +350,25 @@ if(SEPPIA_ENABLE_HIP)
     seppia_core_hip
   )
   target_compile_definitions(seppia_engine_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2b: nn layer HIP mirror. Same src/nn/*.cpp sources as the CUDA seppia_nn,
+  # compiled with SEPPIA_HIP_BACKEND=1 against the *_hip kernel libs. The seams
+  # inside src/nn (seppia/bf16.h, seppia::Stream, kernels/X -> kernels/X_hip,
+  # #ifdef-gated runtime APIs) let these shared sources build on both backends;
+  # the CUDA path is untouched (#else branches). Link list mirrors the CUDA
+  # seppia_nn block. model_qwen4_hip (P3.2c) links this.
+  seppia_library(seppia_nn_hip src/nn)
+  seppia_link(seppia_nn_hip PUBLIC
+    seppia_kernels_norm_hip
+    seppia_kernels_rope_hip
+    seppia_kernels_dense_hip
+    seppia_kernels_blas_hip
+    seppia_kernels_attn_hip
+    seppia_kernels_moe_hip
+    seppia_kernels_head_hip
+    seppia_core_hip
+  )
+  target_compile_definitions(seppia_nn_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 endif()
 
 if(SEPPIA_ENABLE_CUDA)

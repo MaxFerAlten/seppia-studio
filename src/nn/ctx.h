@@ -3,8 +3,11 @@
 #include "core/host/bump.h"
 #include "nn/tensor.h"
 
-#include <cuda_bf16.h>
-#include <cuda_runtime_api.h>
+#include "seppia/bf16.h"
+#include "seppia/types.h"
+#ifndef SEPPIA_HIP_BACKEND
+#include <cuda_runtime_api.h>  // keep the original CUDA transitive include for shared TUs
+#endif
 
 #include <cstddef>
 #include <utility>
@@ -17,7 +20,7 @@ namespace detail {
 
 struct Tap {
     using Fn = void (*)(void* ctx, int slot, const __nv_bfloat16* x, int rows, int row_begin,
-                        cudaStream_t stream);
+                        Stream stream);
     Fn fn = nullptr;
     void* ctx = nullptr;
     int slot_base = 0;
@@ -25,7 +28,7 @@ struct Tap {
     constexpr bool active() const noexcept { return fn != nullptr; }
     constexpr Tap shift(int delta) const noexcept { return {fn, ctx, slot_base + delta}; }
     void emit(int slot_offset, Tensor<const __nv_bfloat16> x, int row_begin,
-              cudaStream_t stream) const {
+              Stream stream) const {
         if (fn) fn(ctx, slot_base + slot_offset, x.data, x.rows, row_begin, stream);
     }
 };
@@ -38,11 +41,11 @@ struct Workspace {
 struct Ctx {
     Bump scratch{};
     std::size_t peak_bytes = 0;
-    cudaStream_t stream = nullptr;
+    Stream stream = nullptr;
     Tap tap{};
 
     Ctx() = default;
-    Ctx(Bump b, std::size_t peak, cudaStream_t s, Tap t) noexcept
+    Ctx(Bump b, std::size_t peak, Stream s, Tap t) noexcept
         : scratch(b), peak_bytes(peak), stream(s), tap(t) {}
     Ctx(const Ctx&) = delete;
     Ctx& operator=(const Ctx&) = delete;
@@ -50,7 +53,7 @@ struct Ctx {
     Ctx& operator=(Ctx&&) noexcept = default;
 
     static Ctx measure(Tap tap = {}) noexcept { return {Bump::measure(), 0, nullptr, tap}; }
-    static Ctx over(void* mem, std::size_t bytes, cudaStream_t s, Tap t = {}) {
+    static Ctx over(void* mem, std::size_t bytes, Stream s, Tap t = {}) {
         return {Bump::over(mem, bytes), 0, s, t};
     }
 

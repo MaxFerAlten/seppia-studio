@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/attn.h"
+#else
 #include "kernels/attn/attn.h"
+#endif
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"

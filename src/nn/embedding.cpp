@@ -1,11 +1,23 @@
 #include "nn/embedding.h"
 
 #include "core/host/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
 #include "nn/nn_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime_api.h>
+#endif
 
 #include <cstddef>
 #include <stdexcept>
@@ -60,6 +72,18 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
         throw std::invalid_argument("Embedding::forward_host: null pointer");
     }
 
+#ifdef SEPPIA_HIP_BACKEND
+    // HIP names this type hipPointerAttribute_t (singular _t), unlike the 1:1
+    // cuda->hip mapping used for the other symbols below.
+    hipPointerAttribute_t attr{};
+    const hipError_t attr_err = hipPointerGetAttributes(&attr, table.data);
+    if (attr_err != hipSuccess) {
+        (void)hipGetLastError();
+        perf::state().note("pageable_h2d", "Embedding::forward_host: unpinned host table");
+    } else if (attr.type != hipMemoryTypeHost) {
+        perf::state().note("pageable_h2d", "Embedding::forward_host: pageable host table");
+    }
+#else
     cudaPointerAttributes attr{};
     const cudaError_t attr_err = cudaPointerGetAttributes(&attr, table.data);
     if (attr_err != cudaSuccess) {
@@ -68,6 +92,7 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
     } else if (attr.type != cudaMemoryTypeHost) {
         perf::state().note("pageable_h2d", "Embedding::forward_host: pageable host table");
     }
+#endif
 
     const auto* base = static_cast<const __nv_bfloat16*>(table.data);
     const std::size_t row_bytes = std::size_t(dim()) * sizeof(__nv_bfloat16);
@@ -76,8 +101,13 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
         if (id < 0 || id >= vocab_size()) {
             throw std::out_of_range("Embedding::forward_host: token id out of range");
         }
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(out.row(t), base + std::size_t(id) * std::size_t(dim()),
+                                 row_bytes, hipMemcpyHostToDevice, c.stream));
+#else
         CUDA_CHECK(cudaMemcpyAsync(out.row(t), base + std::size_t(id) * std::size_t(dim()),
                                    row_bytes, cudaMemcpyHostToDevice, c.stream));
+#endif
     }
     if (has_norm()) {
         kernels::norm::rms_norm(out.data, norm_w, tokens, dim(), norm_eps, out.data, c.stream);

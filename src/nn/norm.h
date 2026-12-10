@@ -1,11 +1,14 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
+#include "seppia/bf16.h"
 
 #include <type_traits>
 

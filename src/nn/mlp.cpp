@@ -1,6 +1,10 @@
 #include "nn/mlp.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
 #include "nn/nn_internal.h"
 
 #include <algorithm>
@@ -9,7 +13,7 @@
 namespace seppia::nn {
 namespace {
 
-void run_activation_inplace(Activation act, Tensor<__nv_bfloat16> buf, cudaStream_t stream) {
+void run_activation_inplace(Activation act, Tensor<__nv_bfloat16> buf, Stream stream) {
     if (act == Activation::gelu_tanh) kernels::norm::gelu_tanh(buf.data, buf.numel(), stream);
     else if (act == Activation::gelu_exact) kernels::norm::gelu_exact(buf.data, buf.numel(), stream);
     else if (act == Activation::silu) kernels::norm::silu(buf.data, buf.numel(), stream);

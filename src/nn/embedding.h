@@ -5,7 +5,7 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/weights.h"
 
-#include <cuda_bf16.h>
+#include "seppia/bf16.h"
 
 #include <cstdint>
 #include <span>
