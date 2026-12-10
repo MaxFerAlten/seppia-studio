@@ -332,6 +332,24 @@ if(SEPPIA_ENABLE_HIP)
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common_hip seppia_core_hip)
     target_compile_definitions(seppia_kernels_${_klib} PUBLIC SEPPIA_HIP_BACKEND=1)
   endforeach()
+
+  # --- P3.2: HIP application layer (engine / model / CLI) ------------------
+  # Mirrors the CUDA block below; added incrementally as each layer is ported so
+  # configure stays green at every step. P3.2a = engine glue only; the
+  # seppia_model_qwen4_hip link + the CLI executable land in P3.2c, tier_hip +
+  # dflash2 in P3.2d. SEPPIA_BUILD_CLI stays OFF until the seppia target links.
+
+  # P3.2a: engine HIP glue (static library). Compiles against the host/gpu/core
+  # HIP headers now; links seppia_model_qwen4_hip (P3.2c) + tier_hip (P3.2d)
+  # later. SEPPIA_HIP_BACKEND=1 makes the shared seam (include/seppia/types.h)
+  # resolve seppia::Stream to hipStream_t for these TUs, matching the kernel libs.
+  seppia_library(seppia_engine_hip src/engine/hip)
+  seppia_link(seppia_engine_hip PUBLIC
+    seppia_engine_host
+    seppia_gpu_hip
+    seppia_core_hip
+  )
+  target_compile_definitions(seppia_engine_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 endif()
 
 if(SEPPIA_ENABLE_CUDA)
