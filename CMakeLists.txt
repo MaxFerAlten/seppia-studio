@@ -373,9 +373,10 @@ if(SEPPIA_ENABLE_HIP)
 
   # P3.2c: qwen4 model HIP mirror. Same shared sources as the CUDA
   # seppia_model_qwen4 (mtp/qwen4/qwen4_forward/qwen4_load/qwen4_spec/vision),
-  # minus the two CUDA kernel TUs: qwen4_kernels.cu (the real kernel port is
-  # P3.2c stage 2) and kernels/vision/vision.cu (vision.cpp is a fail-loud stub
-  # on HIP; the engine/model gates keep text-only paths off the vision tower).
+  # with qwen4_kernels.hip as the HIP port of qwen4_kernels.cu (the .cu stays
+  # untouched for the CUDA build). kernels/vision/vision.cu has no HIP
+  # counterpart: vision.cpp is a fail-loud stub on HIP and the engine/model
+  # gates keep text-only paths off the vision tower.
   # The seams inside the sources (seppia/bf16.h, seppia::Stream, kernels/X ->
   # kernels/X_hip, the cuda::->hip:: namespace alias, #ifdef-gated runtime APIs)
   # let these shared sources build on both backends; the CUDA path is untouched
@@ -383,12 +384,12 @@ if(SEPPIA_ENABLE_HIP)
   # are listed explicitly because nn does not carry them (same as CUDA
   # seppia_nn); models_common_host (registry/qcache/suffix/nvfp4_reorder/
   # dflash2_host) stands in for the unported seppia_models_common GPU lib.
-  # Static-lib stage: kernels_q4::*/vision kernel symbols resolve with the
-  # stage-2 port; the final executable link lands with the CLI (P3.2d).
+  # Static-lib stage: the final executable link lands with the CLI (P3.2d).
   seppia_static_library(seppia_model_qwen4_hip
     src/models/qwen4/mtp.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/qwen4_forward.cpp
+    src/models/qwen4/qwen4_kernels.hip
     src/models/qwen4/qwen4_load.cpp
     src/models/qwen4/qwen4_spec.cpp
     src/models/qwen4/vision.cpp
