@@ -685,6 +685,12 @@ if(SEPPIA_BUILD_TESTS)
     # only (sparse/seal fail loud until phase 4), bf16+fp8 KV.
     seppia_add_test(l0 kernels_gqa_pf tests/l0/kernels_gqa_pf.cpp
                     seppia_kernels_attn_hip seppia_gpu_hip)
+    # Phase 3C (D0a): GQA decode scalar kernel (Qwen4 GQA family) — the path
+    # the HIP interim routing (D0b) funnels every decode through until the AMD
+    # WMMA TC ports land; dense/sparse/splits/fp8/empty-set edges, small
+    # contexts, runs alongside a live engine.
+    seppia_add_test(l0 kernels_gqa_dec tests/l0/kernels_gqa_dec.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp
                     seppia_kernels_moe_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp
@@ -704,8 +710,8 @@ if(SEPPIA_BUILD_TESTS)
                     seppia_gpu_hip seppia_models_common_host)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp
                     seppia_kernels_head_hip seppia_kernels_dense_hip seppia_gpu_hip)
-    foreach(_t kernels_moe_experts kernels_wgemm kernels_qsa_tc kernels_gqa_pf kernels_moe_cache
-               kernels_gdn kernels_dense_gemv kernels_attn_decode kernels_attn_lb
+    foreach(_t kernels_moe_experts kernels_wgemm kernels_qsa_tc kernels_gqa_pf kernels_gqa_dec
+               kernels_moe_cache kernels_gdn kernels_dense_gemv kernels_attn_decode kernels_attn_lb
                kernels_attn_prefill kernels_gqa_qsa kernels_bitlock kernels_pruned_unembed)
       target_include_directories(test_${_t} PRIVATE
                                  "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
