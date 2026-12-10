@@ -430,8 +430,9 @@ __global__ void __launch_bounds__(k_pf_nt, 2)
         }
         __syncthreads();
 
-        // bf16: issue the V staging async now — s_kv is overwritten only after
-        // every warp finished reading the K tile (the sync above).
+        // bf16: stage V now (a synchronous copy on HIP; the placement mirrors
+        // the CUDA async pipeline) — s_kv is overwritten only after every warp
+        // finished reading the K tile (the sync above).
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
             stage_dense_kv_tile<Tag, true>(s_kv, v_cache, aux_cache, v_sink, v_win, kv_heads, g,
                                            j0, kv_cta_end, boundary, nullptr, tid, warp, lane);
@@ -1628,6 +1629,18 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
 
     auto s = static_cast<hipStream_t>(stream);
     if (kv::is_sealed(args.format)) {
+#if defined(SEPPIA_HIP_GQA_PF_WMMA)
+        // The seal-unpack route below hands a ROTATED seal-domain KV cache to
+        // run_gqa_prefill<GqaFmtTag<bf16>, /*RotateQOut=*/true>; the AMD WMMA
+        // dense kernel has no input-rotation branch yet (SealKV is phase 4),
+        // so it would silently compute scores between mismatched domains and
+        // then unrotate the output. Fail loud here to preserve the
+        // no-silent-zeros/garbage guarantee (run_gqa_prefill's own seal check
+        // cannot fire on this route — the tag it receives is bf16).
+        SEPPIA_CHECK(false,
+                     "attn::gqa_prefill: SealKV formats are pending the AMD WMMA port "
+                     "(phase 4); use kv=bf16 or kv=fp8");
+#endif
         const std::size_t need_bytes = gqa_prefill_scratch_bytes(args.format, kv_len, args.shape);
         void* scratch_ptr = nullptr;
         if (need_bytes > 0) {
