@@ -3,6 +3,19 @@
 
 #include "core/hip/memory.h"
 
+// HIP phase 3 (WMMA port): GQA prefill TC kernels on AMD wave32 WMMA
+// (common_hip/mma.cuh). Pattern proven by dflash2 hy4flash k_attend_wmma
+// (gfx11 branch): Q@K^T with both fragments as row-chunk loads (Bt = K rows),
+// online softmax on fv8 accumulators with width-16 shfl reductions, P through
+// a per-warp LDS round-trip, and P@V with V transposed 16x16 into wave-private
+// LDS (the RDNA3 answer to ldmatrix.trans / movmatrix, which have no AMD
+// analog). Gate is per-family (like SEPPIA_HIP_QSA_WMMA / SEPPIA_WGMM_WMMA):
+// defined here => the AMD dense kernel + launcher below are live; the CUDA/PTX
+// bodies under SEPPIA_HIP_ENABLE_TC stay as non-compiled reference. SealKV
+// (Tag::k_is_seal) and the sparse (QSA selected-blocks) path are NOT ported
+// yet and fail loud at the launcher (phase 4).
+#define SEPPIA_HIP_GQA_PF_WMMA 1
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -291,11 +304,282 @@ __device__ __forceinline__ bool stage_sparse_kv_warp_cached(
     return false;
 }
 
-// HIP phase 2: TC off — gqa_prefill_dense_tc_kernel and gqa_prefill_sparse_tc_kernel
-// are CUDA/PTX (ldmatrix, movmatrix, mma.sync) with no AMD equivalent
-// (common_hip/mma.cuh provides nothing); they and run_gqa_prefill compile only
-// under SEPPIA_HIP_ENABLE_TC (phase-3 port). run_gqa_prefill loud-fails; the
-// seal-unpack path (run_seal_unpack_prefill, non-TC) is unaffected.
+// HIP phase 2 note (superseded by SEPPIA_HIP_GQA_PF_WMMA below): the CUDA/PTX
+// gqa_prefill_dense_tc_kernel / gqa_prefill_sparse_tc_kernel bodies (ldmatrix,
+// movmatrix, mma.sync) compile only under SEPPIA_HIP_ENABLE_TC and are kept as
+// a non-compiled reference. The AMD WMMA port of the DENSE kernel lives in the
+// SEPPIA_HIP_GQA_PF_WMMA section below; the sparse kernel is still pending
+// (phase 4) and run_gqa_prefill fails loud for it. The seal-unpack path
+// (run_seal_unpack_prefill, non-TC) is unaffected.
+
+#if defined(SEPPIA_HIP_GQA_PF_WMMA)
+// ---- AMD wave32 WMMA port of gqa_prefill_dense_tc_kernel ----------------
+// Non-seal formats only (bf16 / fp8); the launcher fails loud for seal.
+//
+// LDS layout (bytes; GqaDenseSmem<false> keeps s_q/s_kv at the reference
+// offsets, the WMMA path appends its own regions):
+//   s_q    [0,      32768)  64 rows x 256 halves, swizzle_chunk<k_pf_dch>
+//   s_kv   [32768,  49152)  32 rows x 256 halves, swizzle_chunk<k_pf_dch>
+//   s_p    [49152,  54272)  per-warp P round-trip: 16 rows x 40 halves
+//   s_vt   [54272,  57344)  per-warp V^T scratch: 16 rows x 24 halves (dflash2)
+//   s_invl [57344,  57600)  per-warp 16 floats (epilogue readback)
+//   total 57600 <= 65536 (gfx1100 workgroup LDS limit)
+namespace {
+constexpr int k_pf_p_pitch = 40;  // s_p row pitch (halves): 32 kv + 8 pad
+constexpr int k_pf_vt_pitch = 24;  // s_vt row pitch (halves): 16 kv + 8 pad
+constexpr std::size_t k_pf_smem_amd = 57600;
+}  // namespace
+
+template <class Tag, bool RotateQOut = Tag::k_is_seal>
+__global__ void __launch_bounds__(k_pf_nt, 2)
+    gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
+                                int gate_head_stride, int gate_row_stride,
+                                const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+                                const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
+                                const void* __restrict__ v_sink, const void* __restrict__ k_win,
+                                const void* __restrict__ v_win, int q_heads, int kv_heads,
+                                int dense_tokens, int pos0, int kv_len, float scale_log2e,
+                                uint16_t* __restrict__ out) {
+    using S = GqaDenseSmem<Tag::k_is_seal>;
+    extern __shared__ __align__(128) char smc[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    const int g = static_cast<int>(blockIdx.y);
+    const int gqa = q_heads / kv_heads;
+    const int rows = dense_tokens * gqa;
+    const int r0 = (static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x)) * k_pf_br;
+
+    auto* const s_q = reinterpret_cast<uint16_t*>(smc + S::k_q_off);
+    auto* const s_kv = reinterpret_cast<uint16_t*>(smc + S::k_kv_off);
+    auto* const s_p = reinterpret_cast<uint16_t*>(smc + 49152) + warp * (16 * k_pf_p_pitch);
+    auto* const s_vt = reinterpret_cast<uint16_t*>(smc + 54272) + warp * (16 * k_pf_vt_pitch);
+    auto* const s_invl = reinterpret_cast<float*>(smc + 57344) + warp * 16;
+
+    // Q staging: identical cp_async path to the reference body (non-seal).
+#pragma unroll
+    for (int u = 0; u < (k_pf_br * k_pf_dch) / k_pf_nt; ++u) {
+        const int id = tid + u * k_pf_nt;
+        const int r = id >> 5;
+        const int c = id & 31;
+        const int row_idx = r0 + r < rows ? (r0 + r) : (rows - 1);
+        const int t = row_idx / gqa;
+        const int h = g * gqa + (row_idx - t * gqa);
+        cp_async16(s_q + swizzle_chunk<k_pf_dch>(r, c),
+                   q + (static_cast<std::size_t>(t) * q_heads + h) * k_gqa_d + c * 8);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const int row_hi = r0 + k_pf_br - 1 < rows ? (r0 + k_pf_br - 1) : (rows - 1);
+    const int kv_cta_end = min(pos0 + row_hi / gqa + 1, kv_len);
+    const int qpos_cta_min = pos0 + r0 / gqa;
+    const int boundary = 0;  // non-seal
+
+    // Absolute query position of each of this lane's 8 accumulator rows
+    // (row = 2r + hi; hi is fixed per lane).
+    int qpos[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int row_idx = min(r0 + warp * 16 + 2 * r + hi, rows - 1);
+        qpos[r] = pos0 + row_idx / gqa;
+    }
+
+    fv8 o[16];  // 256 d = 16 n-tiles of 16
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) o[nt] = wmma_fv8_zero();
+    float m[8], l[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        m[r] = -INFINITY;
+        l[r] = 0.0f;
+    }
+
+#pragma unroll 1
+    for (int j0 = 0; j0 < kv_cta_end; j0 += k_pf_bc) {
+        stage_dense_kv_tile<Tag, false>(s_kv, k_cache, aux_cache, k_sink, k_win, kv_heads, g, j0,
+                                        kv_cta_end, boundary, nullptr, tid, warp, lane);
+        if constexpr (Tag::k_kind == GqaKvKind::bf16) cp_async_wait<0>();
+        __syncthreads();
+
+        // S = Q @ K^T over this tile: sc[nt][r] = C[row=2r+hi, col=nt*16+l16],
+        // kv index j0 + nt*16 + l16. Both fragments are row-chunk loads from
+        // the swizzled LDS tiles (Bt = K rows — the verified wmma layout).
+        fv8 sc[2] = {wmma_fv8_zero(), wmma_fv8_zero()};
+#pragma unroll 2
+        for (int kk = 0; kk < k_pf_dch / 2; ++kk) {
+            const uint32_t qa0 =
+                static_cast<uint32_t>(swizzle_chunk<k_pf_dch>(warp * 16 + l16, kk * 2));
+            const uint32_t qa1 =
+                static_cast<uint32_t>(swizzle_chunk<k_pf_dch>(warp * 16 + l16, kk * 2 + 1));
+            const bv16 af = wmma_ld_bv16_chunks(s_q + qa0, s_q + qa1);
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const uint32_t kb0 =
+                    static_cast<uint32_t>(swizzle_chunk<k_pf_dch>(nt * 16 + l16, kk * 2));
+                const uint32_t kb1 =
+                    static_cast<uint32_t>(swizzle_chunk<k_pf_dch>(nt * 16 + l16, kk * 2 + 1));
+                const bv16 bf = wmma_ld_bv16_chunks(s_kv + kb0, s_kv + kb1);
+                sc[nt] = wmma_bf16_16x16x16(af, bf, sc[nt]);
+            }
+        }
+        __syncthreads();
+
+        // bf16: issue the V staging async now — s_kv is overwritten only after
+        // every warp finished reading the K tile (the sync above).
+        if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+            stage_dense_kv_tile<Tag, true>(s_kv, v_cache, aux_cache, v_sink, v_win, kv_heads, g,
+                                           j0, kv_cta_end, boundary, nullptr, tid, warp, lane);
+        }
+
+        // Causal + bounds mask, row max over the tile, online-softmax rescale.
+        const bool need_mask = (j0 + k_pf_bc - 1 > qpos_cta_min) || (j0 + k_pf_bc > kv_len);
+        float mref[8], alpha[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float rm = m[r];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int k_tok = j0 + nt * 16 + l16;
+                const bool ok = !need_mask || ((k_tok <= qpos[r]) && (k_tok < kv_len));
+                float x = sc[nt][r] * scale_log2e;
+                if (!ok) x = -INFINITY;
+                sc[nt][r] = x;
+                rm = fmaxf(rm, x);
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                rm = fmaxf(rm, __shfl_xor_sync(0xFFFFFFFFull, rm, off, 16));
+            }
+            mref[r] = (rm == -INFINITY) ? 0.0f : rm;
+            alpha[r] = (m[r] == -INFINITY) ? 0.0f : ex2_approx_ftz(m[r] - mref[r]);
+            m[r] = rm;
+            l[r] *= alpha[r];
+        }
+        {
+            bool any_alpha = false;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) any_alpha = any_alpha || (alpha[r] != 1.0f);
+            if (__any_sync(0xFFFFFFFFull, any_alpha)) {
+#pragma unroll
+                for (int nt = 0; nt < 16; ++nt)
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) o[nt][r] *= alpha[r];
+            }
+        }
+
+        // P = exp2(S - mref); accumulate row sums; round-trip P through the
+        // per-warp LDS tile (bf16) so the P@V A-fragments can load rows.
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float p0 = ex2_approx_ftz(sc[0][r] - mref[r]);
+            const float p1 = ex2_approx_ftz(sc[1][r] - mref[r]);
+            l[r] += p0 + p1;
+            *reinterpret_cast<__hip_bfloat16*>(s_p + (2 * r + hi) * k_pf_p_pitch + l16) =
+                __float2bfloat16(p0);
+            *reinterpret_cast<__hip_bfloat16*>(s_p + (2 * r + hi) * k_pf_p_pitch + 16 + l16) =
+                __float2bfloat16(p1);
+        }
+        __builtin_amdgcn_wave_barrier();  // s_p store -> A-fragment load (same wave)
+
+        // Wait for / stage V into s_kv, then the whole block must see it.
+        if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+            cp_async_wait<0>();
+        } else {
+            stage_dense_kv_tile<Tag, true>(s_kv, v_cache, aux_cache, v_sink, v_win, kv_heads, g,
+                                           j0, kv_cta_end, boundary, nullptr, tid, warp, lane);
+        }
+        __syncthreads();
+
+        // P @ V: O[q,d] += P[q,kv] * V[kv,d]. AMD has no ldmatrix.trans, so V
+        // is transposed 16x16 into the wave-private s_vt scratch (dflash2
+        // gfx11 pattern): each lane holds 8 halves of one kv row and scatters
+        // them into s_vt[col][kv]; the B-fragment then loads V^T rows.
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const bv16 pf = wmma_ld_bv16_chunks(s_p + l16 * k_pf_p_pitch + ks * 16,
+                                                s_p + l16 * k_pf_p_pitch + ks * 16 + 8);
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const uint32_t vaddr =
+                    static_cast<uint32_t>(swizzle_chunk<k_pf_dch>(ks * 16 + l16, 2 * nt + hi));
+                const uint4 v = *reinterpret_cast<const uint4*>(s_kv + vaddr);
+                // RAW BITS: s_vt holds bf16 bit patterns; assigning through
+                // __hip_bfloat16* would convert value->uint16 (truncation).
+                const uint16_t* const vh = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s_vt[(hi * 8 + j) * k_pf_vt_pitch + l16] = vh[j];
+                __builtin_amdgcn_wave_barrier();
+                const bv16 bf = wmma_ld_bv16(s_vt + l16 * k_pf_vt_pitch);
+                o[nt] = wmma_bf16_16x16x16(pf, bf, o[nt]);
+                __builtin_amdgcn_wave_barrier();  // s_vt load done before next overwrite
+            }
+        }
+        __syncthreads();  // next tile overwrites s_kv
+    }
+
+    // Row sums live per-lane (each lane holds one column of its rows); reduce
+    // across the 16 lanes sharing a row (same hi) before normalizing.
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            l[r] += __shfl_xor_sync(0xFFFFFFFFull, l[r], off, 16);
+        }
+    }
+
+    // Epilogue: normalize by the row sums, write O through the s_q region
+    // (Q is dead), then the row-parallel gate/store readback of the reference
+    // body (inv_l comes from LDS — the accumulator lane mapping differs).
+    float inv_l[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) inv_l[r] = l[r] > 0.0f ? (1.0f / l[r]) : 0.0f;
+    if (l16 == 0) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) s_invl[2 * r + hi] = inv_l[r];
+    }
+
+    auto* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 8 * k_gqa_d;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        if (hi == h) {
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt)
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    s_out_w[r * k_gqa_d + nt * 16 + l16] = o[nt][r];
+        }
+        __builtin_amdgcn_wave_barrier();
+        for (int rr = 0; rr < 8; ++rr) {
+            const int row_idx = r0 + warp * 16 + 2 * rr + h;
+            if (row_idx >= rows) break;
+            const float inv_l_row = s_invl[2 * rr + h];
+            const float4 f0 = *reinterpret_cast<const float4*>(s_out_w + rr * k_gqa_d + 4 * lane);
+            const float4 f1 =
+                *reinterpret_cast<const float4*>(s_out_w + rr * k_gqa_d + 128 + 4 * lane);
+            float o0[4] = {f0.x, f0.y, f0.z, f0.w};
+            float o1[4] = {f1.x, f1.y, f1.z, f1.w};
+            const int t = row_idx / gqa;
+            const int hh = g * gqa + (row_idx - t * gqa);
+            const uint16_t* const gate_ptr =
+                gate != nullptr
+                    ? (gate + static_cast<std::size_t>(t) * gate_row_stride +
+                       static_cast<std::size_t>(hh) * gate_head_stride)
+                    : nullptr;
+            uint16_t* const out_ptr =
+                out + (static_cast<std::size_t>(t) * q_heads + hh) * k_gqa_d;
+            gqa_store_out<RotateQOut>(o0, o1, inv_l_row, gate_ptr, out_ptr, lane);
+        }
+        __builtin_amdgcn_wave_barrier();  // s_out_w read done before next round
+    }
+}
+#endif  // SEPPIA_HIP_GQA_PF_WMMA
+
 #if defined(SEPPIA_HIP_ENABLE_TC)
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_nt, Tag::k_is_seal ? 1 : 2)
@@ -853,6 +1137,34 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                      float scale_log2e, hipStream_t stream) {
+#if defined(SEPPIA_HIP_GQA_PF_WMMA)
+    if constexpr (Tag::k_is_seal) {
+        SEPPIA_CHECK(false,
+                     "attn::gqa_prefill: SealKV formats are pending the AMD WMMA port (phase 4); "
+                     "use kv=bf16 or kv=fp8");
+    } else {
+        if (args.selected_blocks != nullptr && args.top_blocks > 0) {
+            SEPPIA_CHECK(false,
+                         "attn::gqa_prefill: sparse (QSA selected-blocks) path is pending the "
+                         "AMD WMMA port (phase 4)");
+        }
+        const int gqa = args.shape.gqa();
+        const int dense_tokens = args.tokens;
+        if (dense_tokens > 0) {
+            constexpr std::size_t k_smem = k_pf_smem_amd;
+            set_dynamic_smem_once(gqa_prefill_dense_tc_kernel<Tag, RotateQOut>, k_smem, true);
+            const int rows = dense_tokens * gqa;
+            const dim3 grid(static_cast<unsigned>((rows + k_pf_br - 1) / k_pf_br),
+                            static_cast<unsigned>(args.shape.kv_heads));
+            gqa_prefill_dense_tc_kernel<Tag, RotateQOut><<<grid, k_pf_nt, k_smem, stream>>>(
+                static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
+                args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
+                dense_tokens, args.pos0, kv_len, scale_log2e, static_cast<uint16_t*>(args.out));
+            HIP_CHECK(hipGetLastError());
+        }
+    }
+#else
 #if defined(SEPPIA_HIP_ENABLE_TC)
     const int gqa = args.shape.gqa();
     const bool has_sparse = (args.selected_blocks != nullptr && args.top_blocks > 0);
@@ -903,6 +1215,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     // HIP phase 2: TC off — the GQA prefill attention kernels have no software
     // equivalent in this module; fail loudly instead of emitting zeros.
     SEPPIA_CHECK(false, "attn::gqa_prefill requires tensor cores (HIP phase 2: TC off)");
+#endif
 #endif
 }
 
