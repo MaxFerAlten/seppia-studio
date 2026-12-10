@@ -254,6 +254,14 @@ seppia_static_library(seppia_model_qwen4_host
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE nlohmann_json::nlohmann_json)
 
+# Qwen4 loop adapter loader (strata_dual_coda_loop_v1): host-only FP32 pre-fold,
+# built from the existing core/host safetensors reader. Device upload lands with the
+# forward-graph wiring phase, so this target stays backend-neutral.
+seppia_static_library(seppia_loop_adapter_host
+  src/models/qwen4/loop_adapter.cpp
+)
+target_link_libraries(seppia_loop_adapter_host PUBLIC seppia_core_host)
+
 seppia_static_library(seppia_models_common_host
   src/models/common/dflash2_host.cpp
   src/models/common/nvfp4_reorder.cpp
@@ -335,7 +343,8 @@ if(SEPPIA_ENABLE_HIP)
   seppia_library(seppia_kernels_common_hip src/kernels/common_hip)
   seppia_link(seppia_kernels_common_hip PUBLIC seppia_core_hip)
   target_compile_definitions(seppia_kernels_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
-  foreach(_klib dense_hip moe_hip control_hip attn_hip head_hip norm_hip rope_hip gdn_hip)
+  foreach(_klib dense_hip moe_hip control_hip attn_hip head_hip norm_hip rope_hip gdn_hip
+                 loop_hip)
     seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common_hip seppia_core_hip)
     target_compile_definitions(seppia_kernels_${_klib} PUBLIC SEPPIA_HIP_BACKEND=1)
@@ -439,6 +448,8 @@ if(SEPPIA_ENABLE_HIP)
     seppia_nn_hip
     seppia_kernels_gdn_hip
     seppia_kernels_control_hip
+    seppia_kernels_loop_hip
+    seppia_loop_adapter_host
   )
   target_compile_definitions(seppia_model_qwen4_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
@@ -736,6 +747,8 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu model_nvfp4_reorder tests/cpu/model_nvfp4_reorder.cpp seppia_models_common_host)
   seppia_add_test(cpu qcache tests/cpu/models_qcache.cpp seppia_model_inkling2_host seppia_models_common_host)
   seppia_add_test(cpu models_registry tests/cpu/models_registry.cpp seppia_models_common_host)
+  # Loop adapter loader (L1 phase): host-only, path from argv, see tests/l0/loop_adapter_load.cpp.
+  seppia_add_test(l0 loop_adapter_load tests/l0/loop_adapter_load.cpp seppia_loop_adapter_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
@@ -835,6 +848,9 @@ if(SEPPIA_BUILD_TESTS)
                     seppia_kernels_moe_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp
                     seppia_kernels_gdn_hip seppia_gpu_hip)
+    # L4: CrossPassMixer (full-width RMSNorm 8192 + rank-56 low-rank delta).
+    seppia_add_test(l0 kernels_loop_mixer tests/l0/kernels_loop_mixer.cpp
+                    seppia_kernels_loop_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp
                     seppia_kernels_dense_hip seppia_gpu_hip seppia_models_common_host)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp
@@ -851,7 +867,8 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp
                     seppia_kernels_head_hip seppia_kernels_dense_hip seppia_gpu_hip)
     foreach(_t kernels_moe_experts kernels_wgemm kernels_qsa_tc kernels_gqa_pf kernels_gqa_dec
-               kernels_moe_cache kernels_gdn kernels_dense_gemv kernels_attn_decode kernels_attn_lb
+               kernels_moe_cache kernels_gdn kernels_loop_mixer kernels_dense_gemv
+               kernels_attn_decode kernels_attn_lb
                kernels_attn_prefill kernels_gqa_qsa kernels_bitlock kernels_pruned_unembed)
       target_include_directories(test_${_t} PRIVATE
                                  "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
