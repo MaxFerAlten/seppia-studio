@@ -203,6 +203,9 @@ int main() {
         test_gqa_dec(gpu, 1, 300, 8, 2, 0, 4, 4096, kv::Format::bf16, SparseMode::kNone, 421);
         // Dense multi-token (MTP width); host-direct short -> splits = 1.
         test_gqa_dec(gpu, 4, 100, 8, 2, 0, 4, 4096, kv::Format::bf16, SparseMode::kNone, 422);
+        // Dense multi-token + splits (the production MTP combination: m>=2,
+        // eff_keys > 256 -> scalar splits + reducer).
+        test_gqa_dec(gpu, 4, 300, 8, 2, 0, 4, 4096, kv::Format::bf16, SparseMode::kNone, 427);
         // Sparse QSA (ctx > budget) + splits: selected blocks + pool tail.
         test_gqa_dec(gpu, 2, 300, 8, 2, 8, 4, 128, kv::Format::bf16, SparseMode::kPseudoQsa, 423);
         // gqa=12 -> two q-groups with idle warps; short dense -> splits = 1.
