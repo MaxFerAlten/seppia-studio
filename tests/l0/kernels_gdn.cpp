@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 using namespace seppia;
@@ -442,6 +443,32 @@ bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_st
     const auto* k_ptr = q_ptr + s.key_dim();
     const auto* v_ptr = q_ptr + 2 * s.key_dim();
 
+    // Head_dim == 128 chunked prefill is tensor-core only (CUDA TC kernels, or
+    // the HIP WMMA port when compiled in). On a TC-less HIP build the launcher
+    // loud-fails host-side, before any kernel launch; probe once so the L0
+    // binary skips this subtest instead of aborting, and the numeric checks
+    // below run unchanged once the WMMA port is live.
+    {
+        DeviceArray<float> d_probe_s(static_cast<std::size_t>(s.recurrent_state_elems()));
+        DeviceArray<float> d_probe_out(static_cast<std::size_t>(s.value_dim()));
+        bool tc_live = true;
+        try {
+            gdn::prefill(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g.get(),
+                         d_beta.get(), d_probe_s.get(), d_probe_s.get(), d_probe_out.get(), 1,
+                         ctx.stream.get());
+            ctx.sync();
+        } catch (const std::exception& e) {
+            if (std::strstr(e.what(), "tensor cores") == nullptr) throw;
+            tc_live = false;
+        }
+        if (!tc_live) {
+            std::printf("SKIP prefill T=130 (%s): head_dim=128 WMMA TC port not enabled "
+                        "(designed fail-loud)\n",
+                        map_tag);
+            return true;
+        }
+    }
+
     if (fp16_state) {
         const DeltaRef ref = delta_rule_ref(s, qkv_f32, s.qkv_dim(), 0, s.key_dim(),
                                             2 * s.key_dim(), g_f32, beta_f32, &s0, k_tokens);
@@ -457,6 +484,22 @@ bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_st
         ok &= OracleCheck{"prefill 2-stage fp16 T=130 out", 1.5e-3, 1.5e-3, 1.0}(d_out.download(), ref.out);
         ok &= OracleCheck{"prefill 2-stage fp16 T=130 state", 3e-3, 2e-3, 1.0}(
             from_f16_bits(d_s_f16.download()), ref.state);
+        // Determinism: the chunked TC pipeline must be bit-identical on repeated
+        // runs (no uninitialised LDS / scheduling race) under the -O3 L0 build.
+        const std::vector<float> det_out = d_out.download();
+        const std::vector<uint16_t> det_state = d_s_f16.download();
+        bool det_ok = true;
+        for (int rep = 0; rep < 2; ++rep) {
+            d_s_f16.upload(s0_f16);
+            gdn::prefill(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g.get(),
+                         d_beta.get(), reinterpret_cast<const __half*>(d_s_f16.get()),
+                         reinterpret_cast<__half*>(d_s_f16.get()), d_out.get(), k_tokens,
+                         ctx.stream.get(), d_ws.get(), ws_bytes);
+            ctx.sync();
+            det_ok &= (d_out.download() == det_out && d_s_f16.download() == det_state);
+        }
+        std::printf("%s prefill 2-stage fp16 T=130 determinism x3\n", det_ok ? "PASS" : "FAIL");
+        ok &= det_ok;
         return ok;
     }
 
@@ -494,6 +537,24 @@ bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_st
                                             2 * s.key_dim(), g_f32, beta_f32, &s0, k_tokens);
         ok &= OracleCheck{"prefill T=130 vs f64 out", 1e-3, 1e-3, 1.0}(h_out_pre, ref.out);
         ok &= OracleCheck{"prefill T=130 vs f64 state", 1e-3, 1e-3, 1.0}(h_s_pre, ref.state);
+    }
+
+    // Determinism: three runs from the same initial state must be bit-identical
+    // (same rationale as the fp16 branch; -O3 L0 build).
+    {
+        const std::vector<float> det_out = d_out_pre.download();
+        const std::vector<float> det_state = d_s_pre.download();
+        bool det_ok = true;
+        for (int rep = 0; rep < 2; ++rep) {
+            d_s_pre.upload(s0);
+            gdn::prefill(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g.get(),
+                         d_beta.get(), d_s_pre.get(), d_s_pre.get(), d_out_pre.get(), k_tokens,
+                         ctx.stream.get());
+            ctx.sync();
+            det_ok &= (d_out_pre.download() == det_out && d_s_pre.download() == det_state);
+        }
+        std::printf("%s prefill T=130 determinism x3 (%s)\n", det_ok ? "PASS" : "FAIL", map_tag);
+        ok &= det_ok;
     }
 
     DeviceArray<float> d_s_pre_bf16(s0);

@@ -75,9 +75,13 @@ struct alignas(16) PrefillSmem {
             uint16_t p_lo[k_chunk][k_pp];
         } p2;
     } u;
+    // Per-warp WMMA staging (state A for site 1; yt/dt A for the epilogue):
+    // row-major 16x64 split-f16 hi/lo, ~4 KB per warp (4 warps = 16 KB).
+    alignas(16) uint16_t mma_hi[4][16][64];
+    alignas(16) uint16_t mma_lo[4][16][64];
 };
 
-static_assert(sizeof(PrefillSmem) <= 48 * 1024);
+static_assert(sizeof(PrefillSmem) <= 64 * 1024);
 
 struct alignas(16) PrepWySmem {
     uint16_t k_hi[k_chunk][k_kp];
@@ -121,29 +125,38 @@ struct alignas(16) ScanWySmem {
             uint16_t p_lo[k_chunk][k_pp];
         } p2;
     } u;
+    // Per-warp WMMA staging (state A for site 1; yt/dt A for the epilogue).
+    alignas(16) uint16_t mma_hi[4][16][64];
+    alignas(16) uint16_t mma_lo[4][16][64];
 };
 
-static_assert(sizeof(ScanWySmem) <= 48 * 1024);
+static_assert(sizeof(ScanWySmem) <= 64 * 1024);
 
-// HIP phase 2: TC off — the entire chunked-prefill pipeline below is built on
-// CUDA/PTX tensor-core ops (mma.sync m16n8k16 f16, ldmatrix/ldmatrix.trans)
-// with no AMD equivalent (common_hip/mma.cuh provides nothing), and the CUDA
-// original had no __CUDA_ARCH__ guards here. Everything from the fp16-split
-// helpers through dispatch_prefill_kernel compiles only under
-// SEPPIA_HIP_ENABLE_TC (phase-3 WMMA port must restate the mma/ldmatrix
-// wrappers in this header before first use). launch_prefill loud-fails for
-// head_dim==128 otherwise; the head_dim!=128 recurrent fallback is TC-free
-// and stays live.
+// HIP phase 2: TC off — the entire chunked-prefill pipeline below was hipified
+// from CUDA/PTX tensor-core code (mma.sync m16n8k16 f16, ldmatrix/ldmatrix.trans).
+// The AMD wave32 WMMA restatement of those helpers/wrappers now lives in the
+// BEGIN/END_GDN_WMMA_LAYER block right below; the per-site call sites inside
+// the kernels still use the CUDA m16n8k16 spellings (2-arg ldmatrix_x4, the
+// 7-arg mma3_f16) and must be migrated onto the AMD layer before this section
+// compiles. The whole section, from the scalar helpers through
+// dispatch_prefill_kernel, stays behind SEPPIA_HIP_ENABLE_TC;
+// launch_prefill loud-fails for head_dim==128 otherwise, while the head_dim!=128
+// recurrent fallback is TC-free and stays live.
 #if defined(SEPPIA_HIP_ENABLE_TC)
 
+// ---- BEGIN_GDN_WMMA_LAYER -------------------------------------------------
+// Portable scalar helpers (the reference used CUDA-only intrinsics: __float_as_uint
+// / __uint_as_float have no HIP equivalent, so use __builtin_bit_cast — the
+// bit-preserving spelling also used by common_hip/mma.cuh. __floats2half2_rn /
+// __half22float2 exist in hip_fp16.h).
 __device__ __forceinline__ int fp16_scale_exp(float amax) {
     if (!(amax > 1e-30f)) return 0;
-    const int e = static_cast<int>((__float_as_uint(amax) >> 23) & 0xFFu) - 127;
+    const int e = static_cast<int>((__builtin_bit_cast(uint32_t, amax) >> 23) & 0xFFu) - 127;
     return max(-110, min(110, 14 - e));
 }
 
 __device__ __forceinline__ float pow2_f32(int e) {
-    return __uint_as_float(static_cast<uint32_t>(e + 127) << 23);
+    return __builtin_bit_cast(float, static_cast<uint32_t>(e + 127) << 23);
 }
 
 __device__ __forceinline__ void split_f16x2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
@@ -154,32 +167,137 @@ __device__ __forceinline__ void split_f16x2(float x0, float x1, uint32_t& hi, ui
     lo = *reinterpret_cast<const uint32_t*>(&l);
 }
 
-// 3-pass split FP16 (lo*hi + hi*lo + hi*hi) gives 22-bit mantissa precision on FP16 Tensor Cores.
-__device__ __forceinline__ void mma3_f16(float (&c)[4], const uint32_t (&ah)[4],
-                                         const uint32_t (&al)[4], uint32_t bh0, uint32_t bh1,
-                                         uint32_t bl0, uint32_t bl1) {
-    mma_m16n8k16_f16(c, al, bh0, bh1);
-    mma_m16n8k16_f16(c, ah, bl0, bl1);
-    mma_m16n8k16_f16(c, ah, bh0, bh1);
+// AMD wave32 WMMA restatement of the CUDA m16n8k16 layer used by the hipified
+// body below (kernels/gdn/prefill.cu). common_hip/mma.cuh provides a 16x16x16
+// f16 WMMA: one wave32 op, fv8 (8 f32/lane) accumulator, A operand a row-major
+// A[i][k] tile, B operand stored TRANSPOSED Bt[j][k] = B[k][j]; each lane loads
+// 16 contiguous halves from row (lane & 15), lanes 16..31 duplicating rows
+// 0..15 (part of the oracle-verified layout — do not "optimize" it away).
+// There is no ldmatrix/movmatrix on AMD. For sites 1/2/3 the mma B operand is
+// the *transpose* of the source (K^T, Q^T, T^T, P^T), so Bt == the existing
+// row-major buffer (k_hi / t_hi / p_hi) and a plain row load (ldmatrix_x4) is
+// correct. Site 4 (update_state_tile) is the exception: there upd = dd @ K with
+// the mma B operand K itself (not K^T), so Bt = K^T = k_hi^T — a gathered
+// column load (ldmatrix_x4_trans), used there only.
+//
+// Migration map (the per-site phase rewrites call sites; the CUDA spellings
+// still present in the body are the template, not live code):
+//   mma_m16n8k16_f16(c[4], a[4], b0, b1) -> mma_f16_16x16x16(c_fv8, a, b)
+//       (an m16n8k16 *pair* collapses into one 16x16x16 op / one fv8 tile)
+//   mma3_f16(c[4], ah[4], al[4], bh0,bh1, bl0,bl1)
+//                                        -> mma3_f16(c_fv8, ah, al, bh, bl)
+//   ldmatrix_x4(r[4], &tile[ld_row][ld_col])
+//                                        -> ldmatrix_x4(tile, stride, lane)
+//   register A, CUDA m16n8 tile           -> stage_reg_tile_a<NB>(...)
+//   accumulator A, AMD fv8 layout         -> stage_acc_fv8<NB>(...)
+//
+// This block is extracted verbatim by the groundwork scratch-TU compile check
+// (hipcc --offload-arch=gfx1100); keep the BEGIN/END markers.
+
+// Single f16 WMMA op: c += a @ b (16x16x16). Replaces the CUDA m16n8k16 op; the
+// accumulator is the 8-float fv8 tile, not a float[4].
+__device__ __forceinline__ void mma_f16_16x16x16(fv8& c, hv16 a, hv16 b) {
+    c = wmma_f16_16x16x16(a, b, c);
 }
 
-template <class StateT>
-__device__ __forceinline__ float2 load_state_pair(const StateT* p) {
-    if constexpr (std::is_same_v<StateT, __half>) {
-        return __half22float2(*reinterpret_cast<const __half2*>(p));
-    } else {
-        return *reinterpret_cast<const float2*>(p);
-    }
+// 3-pass split-FP16 (al*bh + ah*bl + ah*bh) emulates a 22-bit mantissa on the
+// f16 WMMA; same accumulation order (lowest terms first) as the CUDA original.
+__device__ __forceinline__ void mma3_f16(fv8& c, hv16 ah, hv16 al, hv16 bh, hv16 bl) {
+    c = wmma_f16_16x16x16(al, bh, c);
+    c = wmma_f16_16x16x16(ah, bl, c);
+    c = wmma_f16_16x16x16(ah, bh, c);
 }
 
-template <class StateT>
-__device__ __forceinline__ void store_state_pair(StateT* p, float x, float y) {
-    if constexpr (std::is_same_v<StateT, __half>) {
-        *reinterpret_cast<__half2*>(p) = __floats2half2_rn(x, y);
-    } else {
-        *reinterpret_cast<float2*>(p) = make_float2(x, y);
-    }
+// A operand, or a B operand whose source is already Bt[j][k]: lane L reads row
+// (L & 15) of a row-major 16x16 tile. `tile` points at column 0 of the k/n
+// block; rows are `stride` halves apart. Requires `tile` 16B-aligned and
+// `stride % 8 == 0`, so every row start is 16B-aligned (wmma_ld_hv16 loads
+// 32 bytes as two uint4).
+__device__ __forceinline__ hv16 ldmatrix_x4(const uint16_t* tile, int stride, int lane) {
+    return wmma_ld_hv16(reinterpret_cast<const _Float16*>(tile + (lane & 15) * stride));
 }
+
+// Drain the LDS/gmem counters and wave-barrier so fragment loads after a staging
+// spill see every lane's ds_store. ds_store and flat_load sit on different
+// counters, so a bare s_barrier orders neither (cf. the sparse boundary in
+// attn_hip/gqa_prefill.hip).
+__device__ __forceinline__ void lds_stage_fence() {
+    __builtin_amdgcn_s_waitcnt(0);
+    __syncwarp();
+}
+
+// Gathered column load (B operand whose Bt is the TRANSPOSE of the source): lane
+// L assembles column (L & 15) of a row-major 16x16 source block with 16 manual
+// LDS reads into Bt[L][0..15]. Needed ONLY by site 4 (update_state_tile): there
+// the mma B operand is K itself (Bt = k_hi^T). `tile` = &k_hi[16*kk][k0+16*np],
+// `stride` = k_kp. No extra LDS; mirrors the CUDA ldmatrix.trans semantics.
+typedef unsigned short uv16 __attribute__((ext_vector_type(16)));  // f16 bits
+__device__ __forceinline__ hv16 ldmatrix_x4_trans(const uint16_t* tile, int stride, int lane) {
+    uv16 bits;
+    const int j = lane & 15;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) bits[k] = tile[k * stride + j];
+    return __builtin_bit_cast(hv16, bits);
+}
+
+// F1 staging (register-A, CUDA m16n8 layout): spill a per-lane 16x(NB*8) tile
+// held as `s[NB][4]` — s[j][0..3] = (row gid or gid+8, columns 8*j + 2*tig +
+// {0,1}), gid = lane>>2, tig = lane&3 (the layout load_state_tile / yt use) —
+// into a row-major 16x(NB*8) LDS tile as split f16 hi/lo, scaled by `scale`.
+// NB=8 -> 16x64 (state), NB=4 -> 16x32 (yt). Read back as an A operand with
+// ldmatrix_x4 (lane L reads row L&15). `hi`/`lo` are this wave's [16][Stride]
+// region (Stride % 8 == 0, alignas(16)); `lane` is wave32. Whole wave; ends
+// with the store->load fence.
+template <int NB, int Stride>
+__device__ __forceinline__ void stage_reg_tile_a(const float (&s)[NB][4], float scale,
+                                                 uint16_t (&hi)[16][Stride],
+                                                 uint16_t (&lo)[16][Stride], int lane) {
+    static_assert(NB == 4 || NB == 8, "stage_reg_tile_a: NB must be 4 or 8");
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+#pragma unroll
+    for (int j = 0; j < NB; ++j) {
+        const int col = 8 * j + 2 * tig;
+        uint32_t h0, l0, h1, l1;
+        split_f16x2(s[j][0] * scale, s[j][1] * scale, h0, l0);
+        split_f16x2(s[j][2] * scale, s[j][3] * scale, h1, l1);
+        *reinterpret_cast<uint32_t*>(&hi[gid][col]) = h0;
+        *reinterpret_cast<uint32_t*>(&lo[gid][col]) = l0;
+        *reinterpret_cast<uint32_t*>(&hi[gid + 8][col]) = h1;
+        *reinterpret_cast<uint32_t*>(&lo[gid + 8][col]) = l1;
+    }
+    lds_stage_fence();
+}
+
+// F1 staging (accumulator-A, AMD fv8 layout): spill NB accumulator tiles c[np]
+// — element (row, col) = (2*r + (lane>>4), 16*np + (lane&15)), r in 0..7 — into
+// a row-major 16x(NB*16) LDS tile as split f16 hi/lo, scaled by `scale`. Used to
+// re-stage a prod result (dt, NB=2) before the next prod; a fv8-native state
+// tile is the same shape (NB=4). Same fence contract as stage_reg_tile_a.
+template <int NB, int Stride>
+__device__ __forceinline__ void stage_acc_fv8(const fv8 (&c)[NB], float scale,
+                                              uint16_t (&hi)[16][Stride],
+                                              uint16_t (&lo)[16][Stride], int lane) {
+    const int hi_row = lane >> 4;
+    const int col = lane & 15;
+#pragma unroll
+    for (int np = 0; np < NB; ++np) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = 2 * r + hi_row;
+            const int gcol = 16 * np + col;
+            const float x = c[np][r] * scale;
+            const __half h = __float2half_rn(x);
+            hi[row][gcol] = __half_as_ushort(h);
+            lo[row][gcol] = __half_as_ushort(__float2half_rn(x - __half2float(h)));
+        }
+    }
+    lds_stage_fence();
+}
+// ---- END_GDN_WMMA_LAYER ---------------------------------------------------
+
+// (load_state_pair / store_state_pair removed: the fv8 state tile is loaded and
+// stored scalar per element below.)
 
 __device__ __forceinline__ void split_store8(uint16_t* hi, uint16_t* lo, uint4 u, float scale) {
     uint32_t h0, l0, h1, l1, h2, l2, h3, l3;
@@ -258,68 +376,82 @@ __device__ __forceinline__ void load_split_chunk_prescaled(
     }
 }
 
-__device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float s_a,
+// ---- BEGIN_GDN_SITE3_PROD -------------------------------------------------
+// Site 3: dt = yt @ T^T (lower-triangular), intra = dt @ P^T. A is a PRE-STAGED
+// row-major 16x32 LDS tile (stage_reg_tile_a<4> for yt, stage_acc_fv8<2> for the
+// re-staged dt); B is t_hi/p_hi, which is already Bt (plain ldmatrix_x4). K=32 =
+// 2 blocks; N=32 = two 16-wide fv8 halves c[0] (cols 0..15) / c[1] (16..31); the
+// np >= kk range preserves the block-triangular structure (correctness).
+template <int Stride>
+__device__ __forceinline__ void prod_reg16x32_tril(const uint16_t (&ahi)[16][Stride],
+                                                   const uint16_t (&alo)[16][Stride],
                                                    const uint16_t (&bh_m)[k_chunk][k_pp],
                                                    const uint16_t (&bl_m)[k_chunk][k_pp], int lane,
-                                                   float (&c)[4][4]) {
-    const int b_row = 8 * (lane >> 4) + (lane & 7);
-    const int b_col = 8 * ((lane >> 3) & 1);
+                                                   fv8 (&c)[2]) {
+    c[0] = wmma_fv8_zero();
+    c[1] = wmma_fv8_zero();
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {
-        uint32_t ah[4], al[4];
-        split_f16x2(a[2 * kk][0] * s_a, a[2 * kk][1] * s_a, ah[0], al[0]);
-        split_f16x2(a[2 * kk][2] * s_a, a[2 * kk][3] * s_a, ah[1], al[1]);
-        split_f16x2(a[2 * kk + 1][0] * s_a, a[2 * kk + 1][1] * s_a, ah[2], al[2]);
-        split_f16x2(a[2 * kk + 1][2] * s_a, a[2 * kk + 1][3] * s_a, ah[3], al[3]);
+        const hv16 ah = ldmatrix_x4(&ahi[0][16 * kk], Stride, lane);
+        const hv16 al = ldmatrix_x4(&alo[0][16 * kk], Stride, lane);
 #pragma unroll
         for (int np = kk; np < 2; ++np) {
-            uint32_t bh[4], bl[4];
-            ldmatrix_x4(bh, &bh_m[16 * np + b_row][16 * kk + b_col]);
-            ldmatrix_x4(bl, &bl_m[16 * np + b_row][16 * kk + b_col]);
-            mma3_f16(c[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            mma3_f16(c[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            const hv16 bh = ldmatrix_x4(&bh_m[16 * np][16 * kk], k_pp, lane);
+            const hv16 bl = ldmatrix_x4(&bl_m[16 * np][16 * kk], k_pp, lane);
+            mma3_f16(c[np], ah, al, bh, bl);
         }
     }
 }
+// ---- END_GDN_SITE3_PROD ---------------------------------------------------
 
 template <class StateT>
 __device__ __forceinline__ void load_state_tile(const StateT* state_in,
                                                 std::size_t state_head_off, int j0, int v0, int k0,
-                                                int gid, int tig, float (&s)[8][4]) {
+                                                int lane, fv8 (&s)[4]) {
+    const int hi_row = lane >> 4;
+    const int col0 = lane & 15;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (state_in) {
-            const int c_col = k0 + 8 * j + 2 * tig;
-            const std::size_t r0 =
-                state_head_off + static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
-            const std::size_t r1 =
-                state_head_off + static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
-            const float2 f0 = load_state_pair<StateT>(state_in + r0);
-            const float2 f1 = load_state_pair<StateT>(state_in + r1);
-            s[j][0] = f0.x;
-            s[j][1] = f0.y;
-            s[j][2] = f1.x;
-            s[j][3] = f1.y;
-        } else {
-            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+    for (int np = 0; np < 4; ++np) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = 2 * r + hi_row;
+            if (state_in) {
+                const std::size_t idx =
+                    state_head_off + static_cast<std::size_t>(j0 + v0 + row) * k_head_dim + k0 +
+                    16 * np + col0;
+                if constexpr (std::is_same_v<StateT, __half>) {
+                    s[np][r] = __half2float(state_in[idx]);
+                } else {
+                    s[np][r] = state_in[idx];
+                }
+            } else {
+                s[np][r] = 0.0f;
+            }
         }
     }
 }
 
 template <class StateT>
 __device__ __forceinline__ void store_state_tile(StateT* state_out, std::size_t state_head_off,
-                                                 int j0, int v0, int k0, int gid, int tig,
-                                                 const float (&s)[8][4]) {
+                                                 int j0, int v0, int k0, int lane,
+                                                 const fv8 (&s)[4]) {
     if (!state_out) return;
+    const int hi_row = lane >> 4;
+    const int col0 = lane & 15;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int c_col = k0 + 8 * j + 2 * tig;
-        const std::size_t r0 =
-            state_head_off + static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
-        const std::size_t r1 =
-            state_head_off + static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
-        store_state_pair<StateT>(state_out + r0, s[j][0], s[j][1]);
-        store_state_pair<StateT>(state_out + r1, s[j][2], s[j][3]);
+    for (int np = 0; np < 4; ++np) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = 2 * r + hi_row;
+            const std::size_t idx = state_head_off +
+                                    static_cast<std::size_t>(j0 + v0 + row) * k_head_dim + k0 +
+                                    16 * np + col0;
+            if constexpr (std::is_same_v<StateT, __half>) {
+                state_out[idx] = __float2half_rn(s[np][r]);
+            } else {
+                state_out[idx] = s[np][r];
+            }
+        }
     }
 }
 
@@ -341,50 +473,48 @@ __device__ __forceinline__ float split_store_col32(const float (&v)[k_chunk],
     return pow2_f32(-e);
 }
 
+template <int Stride>
 __device__ __forceinline__ void mma_state_kq(
-    const float (&s)[8][4], const uint16_t (&k_hi)[k_chunk][k_kp],
+    const fv8 (&s)[4], const uint16_t (&k_hi)[k_chunk][k_kp],
     const uint16_t (&k_lo)[k_chunk][k_kp], const uint16_t (&q_hi)[k_chunk][k_kp],
-    const uint16_t (&q_lo)[k_chunk][k_kp], int k0, int b_row_ld, int b_col_ld,
-    float (&xt)[4][4], float (&qs)[4][4]) {
-    float ms[4] = {};
+    const uint16_t (&q_lo)[k_chunk][k_kp], int k0, uint16_t (&shi)[16][Stride],
+    uint16_t (&slo)[16][Stride], int lane, fv8 (&xt)[2], fv8 (&qs)[2]) {
+    // A = state (fv8[4], 16x64). Scale it once into row-major f16 hi/lo LDS, then
+    // run K=64 = 4 blocks x N=32 = 2 blocks of the 16x16 WMMA.
+    float ms = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int np = 0; np < 4; ++np)
 #pragma unroll
-        for (int q_i = 0; q_i < 4; ++q_i) ms[q_i] = fmaxf(ms[q_i], fabsf(s[j][q_i]));
-    }
-    const int es =
-        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(ms[0], ms[1]), fmaxf(ms[2], ms[3]))));
-    const float s_a = pow2_f32(es);
+        for (int r = 0; r < 8; ++r) ms = fmaxf(ms, fabsf(s[np][r]));
+    const int es = fp16_scale_exp(warp_reduce_max(ms));
+    stage_acc_fv8<4>(s, pow2_f32(es), shi, slo, lane);
+    xt[0] = wmma_fv8_zero();
+    xt[1] = wmma_fv8_zero();
+    qs[0] = wmma_fv8_zero();
+    qs[1] = wmma_fv8_zero();
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
-        uint32_t ah[4], al[4];
-        split_f16x2(s[2 * kk][0] * s_a, s[2 * kk][1] * s_a, ah[0], al[0]);
-        split_f16x2(s[2 * kk][2] * s_a, s[2 * kk][3] * s_a, ah[1], al[1]);
-        split_f16x2(s[2 * kk + 1][0] * s_a, s[2 * kk + 1][1] * s_a, ah[2], al[2]);
-        split_f16x2(s[2 * kk + 1][2] * s_a, s[2 * kk + 1][3] * s_a, ah[3], al[3]);
+        const hv16 ah = ldmatrix_x4(&shi[0][16 * kk], Stride, lane);
+        const hv16 al = ldmatrix_x4(&slo[0][16 * kk], Stride, lane);
 #pragma unroll
         for (int np = 0; np < 2; ++np) {
-            uint32_t bh[4], bl[4];
-            ldmatrix_x4(bh, &k_hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-            ldmatrix_x4(bl, &k_lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-            mma3_f16(xt[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            mma3_f16(xt[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-            ldmatrix_x4(bh, &q_hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-            ldmatrix_x4(bl, &q_lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-            mma3_f16(qs[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            mma3_f16(qs[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            hv16 bh = ldmatrix_x4(&k_hi[16 * np][k0 + 16 * kk], k_kp, lane);
+            hv16 bl = ldmatrix_x4(&k_lo[16 * np][k0 + 16 * kk], k_kp, lane);
+            mma3_f16(xt[np], ah, al, bh, bl);
+            bh = ldmatrix_x4(&q_hi[16 * np][k0 + 16 * kk], k_kp, lane);
+            bl = ldmatrix_x4(&q_lo[16 * np][k0 + 16 * kk], k_kp, lane);
+            mma3_f16(qs[np], ah, al, bh, bl);
         }
     }
     const float descale_x = pow2_f32(-(k_k_exp + es));
     const float descale_q = pow2_f32(-(k_q_exp + es));
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+    for (int np = 0; np < 2; ++np)
 #pragma unroll
-        for (int q_i = 0; q_i < 4; ++q_i) {
-            xt[nt][q_i] *= descale_x;
-            qs[nt][q_i] *= descale_q;
+        for (int r = 0; r < 8; ++r) {
+            xt[np][r] *= descale_x;
+            qs[np][r] *= descale_q;
         }
-    }
 }
 
 template <class SmemVT>
@@ -395,140 +525,120 @@ __device__ __forceinline__ float smem_v_to_f32(SmemVT val) {
 
 template <class OutT, class SmemVT>
 __device__ __forceinline__ void emit_chunk_outputs(
-    int valid, int chunk_start, int h, int v_heads, int j0, int v0, int gid, int tig, int lane,
-    const float (&xt)[4][4], float (&qs)[4][4], const float (&x_red)[k_v_tile][k_chunk],
+    int valid, int chunk_start, int h, int v_heads, int j0, int v0, int lane,
+    const fv8 (&xt)[2], fv8 (&qs)[2], const float (&x_red)[k_v_tile][k_chunk],
     const float (&qs_red)[k_v_tile][k_chunk], const SmemVT (&v)[k_chunk][k_v_tile + 1],
     const float (&beta)[k_chunk], const float (&exp_cg)[k_chunk],
     const float (&exp_dec)[k_chunk], const uint16_t (&t_hi)[k_chunk][k_pp],
     const uint16_t (&t_lo)[k_chunk][k_pp], const uint16_t (&p_hi)[k_chunk][k_pp],
     const uint16_t (&p_lo)[k_chunk][k_pp], float inv_st, float inv_sp, OutT* __restrict__ out,
-    uint16_t (&dd_hi)[k_v_tile][k_pp], uint16_t (&dd_lo)[k_v_tile][k_pp], float& inv_sdd) {
-    float yt[4][4];
-    float my[4] = {};
+    uint16_t (&dd_hi)[k_v_tile][k_pp], uint16_t (&dd_lo)[k_v_tile][k_pp], float& inv_sdd,
+    uint16_t (&stage_hi)[16][64], uint16_t (&stage_lo)[16][64]) {
+    // yt = beta * (v - exp_cg*(xt + x_red)), in the AMD accumulator layout
+    // (row = value = acc_m, col = token = 16*np + acc_n). Same for qs += qs_red.
+    fv8 yt[2];
+    float my = 0.0f;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int t0 = 8 * nt + 2 * tig;
-        const int t1 = t0 + 1;
-        const float b0 = beta[t0];
-        const float b1 = beta[t1];
-        const float e0 = exp_cg[t0];
-        const float e1 = exp_cg[t1];
-
-        const float x0 = xt[nt][0] + x_red[v0 + gid][t0];
-        const float x1 = xt[nt][1] + x_red[v0 + gid][t1];
-        const float x2 = xt[nt][2] + x_red[v0 + gid + 8][t0];
-        const float x3 = xt[nt][3] + x_red[v0 + gid + 8][t1];
-
-        qs[nt][0] += qs_red[v0 + gid][t0];
-        qs[nt][1] += qs_red[v0 + gid][t1];
-        qs[nt][2] += qs_red[v0 + gid + 8][t0];
-        qs[nt][3] += qs_red[v0 + gid + 8][t1];
-
-        yt[nt][0] = b0 * fmaf(-e0, x0, smem_v_to_f32(v[t0][v0 + gid]));
-        yt[nt][1] = b1 * fmaf(-e1, x1, smem_v_to_f32(v[t1][v0 + gid]));
-        yt[nt][2] = b0 * fmaf(-e0, x2, smem_v_to_f32(v[t0][v0 + gid + 8]));
-        yt[nt][3] = b1 * fmaf(-e1, x3, smem_v_to_f32(v[t1][v0 + gid + 8]));
+    for (int np = 0; np < 2; ++np) {
 #pragma unroll
-        for (int q_i = 0; q_i < 4; ++q_i) my[q_i] = fmaxf(my[q_i], fabsf(yt[nt][q_i]));
-    }
-
-    const int ey =
-        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(my[0], my[1]), fmaxf(my[2], my[3]))));
-    float dt[4][4] = {};
-    prod_reg16x32_tril(yt, pow2_f32(ey), t_hi, t_lo, lane, dt);
-    const float s_yt = pow2_f32(-ey) * inv_st;
-    float md[4] = {};
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-        for (int q_i = 0; q_i < 4; ++q_i) {
-            dt[nt][q_i] *= s_yt;
-            md[q_i] = fmaxf(md[q_i], fabsf(dt[nt][q_i]));
+        for (int r = 0; r < 8; ++r) {
+            const int row = wmma_acc_m(r, lane);
+            const int col = 16 * np + wmma_acc_n(r, lane);
+            const float x = xt[np][r] + x_red[v0 + row][col];
+            qs[np][r] += qs_red[v0 + row][col];
+            const float y = beta[col] * fmaf(-exp_cg[col], x, smem_v_to_f32(v[col][v0 + row]));
+            yt[np][r] = y;
+            my = fmaxf(my, fabsf(y));
         }
     }
 
-    const int ed =
-        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(md[0], md[1]), fmaxf(md[2], md[3]))));
-    float intra[4][4] = {};
-    prod_reg16x32_tril(dt, pow2_f32(ed), p_hi, p_lo, lane, intra);
+    const int ey = fp16_scale_exp(warp_reduce_max(my));
+    stage_acc_fv8<2>(yt, pow2_f32(ey), stage_hi, stage_lo, lane);
+    fv8 dt[2];
+    prod_reg16x32_tril(stage_hi, stage_lo, t_hi, t_lo, lane, dt);
+    lds_stage_fence();  // prod reads done before re-staging dt over the same scratch
+    const float s_yt = pow2_f32(-ey) * inv_st;
+    float md = 0.0f;
+#pragma unroll
+    for (int np = 0; np < 2; ++np)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            dt[np][r] *= s_yt;
+            md = fmaxf(md, fabsf(dt[np][r]));
+        }
+
+    const int ed = fp16_scale_exp(warp_reduce_max(md));
+    stage_acc_fv8<2>(dt, pow2_f32(ed), stage_hi, stage_lo, lane);
+    fv8 intra[2];
+    prod_reg16x32_tril(stage_hi, stage_lo, p_hi, p_lo, lane, intra);
     const float s_dp = pow2_f32(-ed) * inv_sp;
 
-    float dd[4][4];
-    float mdd[4] = {};
+    fv8 dd[2];
+    float mdd = 0.0f;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int t0 = 8 * nt + 2 * tig;
-        const int t1 = t0 + 1;
-        const float e0 = exp_cg[t0];
-        const float e1 = exp_cg[t1];
-        if (t0 < valid) {
-            const std::size_t base0 =
-                (static_cast<std::size_t>(chunk_start + t0) * v_heads + h) * k_head_dim + j0 + v0 +
-                gid;
-            detail::store_out<OutT>(out + base0, fmaf(intra[nt][0], s_dp, e0 * qs[nt][0]));
-            detail::store_out<OutT>(out + base0 + 8, fmaf(intra[nt][2], s_dp, e0 * qs[nt][2]));
-        }
-        if (t1 < valid) {
-            const std::size_t base1 =
-                (static_cast<std::size_t>(chunk_start + t1) * v_heads + h) * k_head_dim + j0 + v0 +
-                gid;
-            detail::store_out<OutT>(out + base1, fmaf(intra[nt][1], s_dp, e1 * qs[nt][1]));
-            detail::store_out<OutT>(out + base1 + 8, fmaf(intra[nt][3], s_dp, e1 * qs[nt][3]));
-        }
-        const float d0 = exp_dec[t0];
-        const float d1 = exp_dec[t1];
-        dd[nt][0] = dt[nt][0] * d0;
-        dd[nt][1] = dt[nt][1] * d1;
-        dd[nt][2] = dt[nt][2] * d0;
-        dd[nt][3] = dt[nt][3] * d1;
+    for (int np = 0; np < 2; ++np) {
 #pragma unroll
-        for (int q_i = 0; q_i < 4; ++q_i) mdd[q_i] = fmaxf(mdd[q_i], fabsf(dd[nt][q_i]));
+        for (int r = 0; r < 8; ++r) {
+            const int row = wmma_acc_m(r, lane);
+            const int col = 16 * np + wmma_acc_n(r, lane);
+            if (col < valid) {
+                const std::size_t base =
+                    (static_cast<std::size_t>(chunk_start + col) * v_heads + h) * k_head_dim +
+                    j0 + v0 + row;
+                detail::store_out<OutT>(out + base,
+                                        fmaf(intra[np][r], s_dp, exp_cg[col] * qs[np][r]));
+            }
+            const float d = dt[np][r] * exp_dec[col];
+            dd[np][r] = d;
+            mdd = fmaxf(mdd, fabsf(d));
+        }
     }
 
-    const int edd =
-        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(mdd[0], mdd[1]), fmaxf(mdd[2], mdd[3]))));
+    const int edd = fp16_scale_exp(warp_reduce_max(mdd));
     const float s_dd = pow2_f32(edd);
     if (lane == 0) inv_sdd = pow2_f32(-edd);
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int t0 = 8 * nt + 2 * tig;
-        uint32_t ph0, pl0, ph1, pl1;
-        split_f16x2(dd[nt][0] * s_dd, dd[nt][1] * s_dd, ph0, pl0);
-        split_f16x2(dd[nt][2] * s_dd, dd[nt][3] * s_dd, ph1, pl1);
-        *reinterpret_cast<uint32_t*>(&dd_hi[v0 + gid][t0]) = ph0;
-        *reinterpret_cast<uint32_t*>(&dd_lo[v0 + gid][t0]) = pl0;
-        *reinterpret_cast<uint32_t*>(&dd_hi[v0 + gid + 8][t0]) = ph1;
-        *reinterpret_cast<uint32_t*>(&dd_lo[v0 + gid + 8][t0]) = pl1;
+    for (int np = 0; np < 2; ++np) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = wmma_acc_m(r, lane);
+            const int col = 16 * np + wmma_acc_n(r, lane);
+            const float x = dd[np][r] * s_dd;
+            const __half hi = __float2half_rn(x);
+            dd_hi[v0 + row][col] = __half_as_ushort(hi);
+            dd_lo[v0 + row][col] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+        }
     }
 }
 
 __device__ __forceinline__ void update_state_tile(
     const uint16_t (&dd_hi)[k_v_tile][k_pp], const uint16_t (&dd_lo)[k_v_tile][k_pp],
     const uint16_t (&k_hi)[k_chunk][k_kp], const uint16_t (&k_lo)[k_chunk][k_kp], int v0, int k0,
-    int a_row_ld, int a_col_ld, float inv_sdd, float chunk_decay, float (&s)[8][4]) {
-    float upd[8][4] = {};
+    int lane, float inv_sdd, float chunk_decay, fv8 (&s)[4]) {
+    // upd = dd @ K (K row-major [token][dim]): A = dd (row-major [value][token],
+    // stride k_pp), B = K^T = k_hi^T gathered (ldmatrix_x4_trans, stride k_kp).
+    // K = 32 = 2 blocks, N = 64 = 4.
+    fv8 upd[4];
+#pragma unroll
+    for (int np = 0; np < 4; ++np) upd[np] = wmma_fv8_zero();
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {
-        uint32_t ah[4], al[4];
-        ldmatrix_x4(ah, &dd_hi[v0 + a_row_ld][16 * kk + a_col_ld]);
-        ldmatrix_x4(al, &dd_lo[v0 + a_row_ld][16 * kk + a_col_ld]);
+        const hv16 ah = ldmatrix_x4(&dd_hi[v0][16 * kk], k_pp, lane);
+        const hv16 al = ldmatrix_x4(&dd_lo[v0][16 * kk], k_pp, lane);
 #pragma unroll
         for (int np = 0; np < 4; ++np) {
-            uint32_t bh[4], bl[4];
-            ldmatrix_x4_trans(bh, &k_hi[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
-            ldmatrix_x4_trans(bl, &k_lo[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
-            mma3_f16(upd[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            mma3_f16(upd[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            // Site 4 is the only non-plain B: gather k_hi^T (see the layer note).
+            const hv16 bh = ldmatrix_x4_trans(&k_hi[16 * kk][k0 + 16 * np], k_kp, lane);
+            const hv16 bl = ldmatrix_x4_trans(&k_lo[16 * kk][k0 + 16 * np], k_kp, lane);
+            mma3_f16(upd[np], ah, al, bh, bl);
         }
     }
     const float s_upd = inv_sdd * pow2_f32(-k_k_exp);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int np = 0; np < 4; ++np)
 #pragma unroll
-        for (int q_i = 0; q_i < 4; ++q_i) {
-            s[j][q_i] = fmaf(upd[j][q_i], s_upd, s[j][q_i] * chunk_decay);
-        }
-    }
+        for (int r = 0; r < 8; ++r)
+            s[np][r] = fmaf(upd[np][r], s_upd, s[np][r] * chunk_decay);
 }
 
 template <bool k_tiled_heads>
@@ -546,8 +656,6 @@ prefill_prep_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int gid = lane >> 2;
-    const int tig = lane & 3;
     const int hw = tid >> 4;
     const int hl = tid & 15;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
@@ -560,11 +668,6 @@ prefill_prep_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
                           inv_sqrt_d * pow2_f32(k_q_exp), hw, hl, smem.q_inv);
     __syncthreads();
 
-    const int a_row_ld = (lane & 7) + 8 * ((lane >> 3) & 1);
-    const int a_col_ld = 8 * (lane >> 4);
-    const int b_row_ld = 8 * (lane >> 4) + (lane & 7);
-    const int b_col_ld = 8 * ((lane >> 3) & 1);
-
     {
         const int pr = wid >> 1;
         const int mt = wid & 1;
@@ -572,31 +675,28 @@ prefill_prep_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
         const uint16_t (&al_m)[k_chunk][k_kp] = pr ? smem.q_lo : smem.k_lo;
         const float descale = pr ? pow2_f32(-(k_q_exp + k_k_exp)) : pow2_f32(-2 * k_k_exp);
         const int np_end = mt + 1;
+        // Site 2: raw_kk = K@K^T (pr==0), raw_qk = Q@K^T (pr==1). A = ah_m
+        // (row-major), Bt = k_hi (the same buffer — plain ldmatrix_x4). One fv8
+        // per np collapses the CUDA n8 pair; the epilogue reads the AMD
+        // accumulator map (row=acc_m, col=acc_n), not the CUDA gid/tig indices.
         for (int np = 0; np < np_end; ++np) {
-            float c0[4] = {};
-            float c1[4] = {};
+            fv8 c = wmma_fv8_zero();
 #pragma unroll
             for (int kk = 0; kk < k_head_dim / 16; ++kk) {
-                uint32_t ah[4], al[4], bh[4], bl[4];
-                ldmatrix_x4(ah, &ah_m[16 * mt + a_row_ld][16 * kk + a_col_ld]);
-                ldmatrix_x4(al, &al_m[16 * mt + a_row_ld][16 * kk + a_col_ld]);
-                ldmatrix_x4(bh, &smem.k_hi[16 * np + b_row_ld][16 * kk + b_col_ld]);
-                ldmatrix_x4(bl, &smem.k_lo[16 * np + b_row_ld][16 * kk + b_col_ld]);
-                mma3_f16(c0, ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(c1, ah, al, bh[2], bh[3], bl[2], bl[3]);
+                const hv16 ah = ldmatrix_x4(&ah_m[16 * mt][16 * kk], k_kp, lane);
+                const hv16 al = ldmatrix_x4(&al_m[16 * mt][16 * kk], k_kp, lane);
+                const hv16 bh = ldmatrix_x4(&smem.k_hi[16 * np][16 * kk], k_kp, lane);
+                const hv16 bl = ldmatrix_x4(&smem.k_lo[16 * np][16 * kk], k_kp, lane);
+                mma3_f16(c, ah, al, bh, bl);
             }
-            const float* cs[2] = {c0, c1};
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) {
-                    const int t = 16 * mt + gid + 8 * (q_i >> 1);
-                    const int i = 16 * np + 8 * nt + 2 * tig + (q_i & 1);
-                    if (pr == 0) {
-                        if (i < t) smem.raw_kk[t][i] = cs[nt][q_i] * descale;
-                    } else if (i <= t) {
-                        smem.raw_qk[t][i] = cs[nt][q_i] * descale;
-                    }
+            for (int r = 0; r < 8; ++r) {
+                const int t = 16 * mt + wmma_acc_m(r, lane);
+                const int i = 16 * np + wmma_acc_n(r, lane);
+                if (pr == 0) {
+                    if (i < t) smem.raw_kk[t][i] = c[r] * descale;
+                } else if (i <= t) {
+                    smem.raw_qk[t][i] = c[r] * descale;
                 }
             }
         }
@@ -681,8 +781,6 @@ prefill_scan_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int gid = lane >> 2;
-    const int tig = lane & 3;
     const int hw = tid >> 4;
     const int hl = tid & 15;
     const int w_v = wid >> 1;
@@ -693,15 +791,11 @@ prefill_scan_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
     const std::size_t state_head_off =
         static_cast<std::size_t>(h) * k_head_dim * k_head_dim;
 
-    float s[8][4];
-    load_state_tile(state_in, state_head_off, j0, v0, k0, gid, tig, s);
+    fv8 s[4];
+    load_state_tile(state_in, state_head_off, j0, v0, k0, lane, s);
 
     __shared__ ScanWySmem smem;
 
-    const int a_row_ld = (lane & 7) + 8 * ((lane >> 3) & 1);
-    const int a_col_ld = 8 * (lane >> 4);
-    const int b_row_ld = 8 * (lane >> 4) + (lane & 7);
-    const int b_col_ld = 8 * ((lane >> 3) & 1);
     const int cp_r = tid >> 2;
     const int cp_c = (tid & 3) * 8;
     // HIP: __float2bfloat16_rn absent; __float2bfloat16 is RN.
@@ -744,10 +838,10 @@ prefill_scan_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
         }
         __syncthreads();
 
-        float xt[4][4] = {};
-        float qs[4][4] = {};
-        mma_state_kq(s, smem.k_hi, smem.k_lo, smem.u.q.hi, smem.u.q.lo, k0, b_row_ld, b_col_ld,
-                     xt, qs);
+        fv8 xt[2];
+        fv8 qs[2];
+        mma_state_kq(s, smem.k_hi, smem.k_lo, smem.u.q.hi, smem.u.q.lo, k0, smem.mma_hi[wid],
+                     smem.mma_lo[wid], lane, xt, qs);
         __syncthreads();
 
         *reinterpret_cast<uint4*>(&smem.u.p2.t_hi[cp_r][cp_c]) =
@@ -761,36 +855,34 @@ prefill_scan_wy_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
 
         if (w_k == 1) {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                smem.u.p2.x_red[v0 + gid][t0] = xt[nt][0];
-                smem.u.p2.x_red[v0 + gid][t0 + 1] = xt[nt][1];
-                smem.u.p2.x_red[v0 + gid + 8][t0] = xt[nt][2];
-                smem.u.p2.x_red[v0 + gid + 8][t0 + 1] = xt[nt][3];
-                smem.u.p2.qs_red[v0 + gid][t0] = qs[nt][0];
-                smem.u.p2.qs_red[v0 + gid][t0 + 1] = qs[nt][1];
-                smem.u.p2.qs_red[v0 + gid + 8][t0] = qs[nt][2];
-                smem.u.p2.qs_red[v0 + gid + 8][t0 + 1] = qs[nt][3];
+            for (int np = 0; np < 2; ++np) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = wmma_acc_m(r, lane);
+                    const int col = 16 * np + wmma_acc_n(r, lane);
+                    smem.u.p2.x_red[v0 + row][col] = xt[np][r];
+                    smem.u.p2.qs_red[v0 + row][col] = qs[np][r];
+                }
             }
         }
         __syncthreads();
 
         if (w_k == 0) {
-            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, gid, tig, lane, xt, qs,
+            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, lane, xt, qs,
                                smem.u.p2.x_red, smem.u.p2.qs_red, smem.v, smem.beta, smem.exp_cg,
                                smem.exp_dec, smem.u.p2.t_hi, smem.u.p2.t_lo, smem.u.p2.p_hi,
                                smem.u.p2.p_lo, smem.inv_st, smem.inv_sp, out, smem.dd_hi,
-                               smem.dd_lo, smem.inv_sdd[w_v]);
+                               smem.dd_lo, smem.inv_sdd[w_v], smem.mma_hi[wid], smem.mma_lo[wid]);
         }
         __syncthreads();
 
-        update_state_tile(smem.dd_hi, smem.dd_lo, smem.k_hi, smem.k_lo, v0, k0, a_row_ld,
-                          a_col_ld, smem.inv_sdd[w_v], smem.chunk_decay, s);
+        update_state_tile(smem.dd_hi, smem.dd_lo, smem.k_hi, smem.k_lo, v0, k0, lane,
+                          smem.inv_sdd[w_v], smem.chunk_decay, s);
 
         if (c + 1 < num_chunks) __syncthreads();
     }
 
-    store_state_tile(state_out, state_head_off, j0, v0, k0, gid, tig, s);
+    store_state_tile(state_out, state_head_off, j0, v0, k0, lane, s);
 }
 
 template <class StateT, class OutT, bool k_tiled_heads>
@@ -806,8 +898,6 @@ prefill_chunk32_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int gid = lane >> 2;
-    const int tig = lane & 3;
     const int hw = tid >> 4;
     const int hl = tid & 15;
     const int w_v = wid >> 1;
@@ -819,15 +909,10 @@ prefill_chunk32_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
     const std::size_t state_head_off =
         static_cast<std::size_t>(h) * k_head_dim * k_head_dim;
 
-    float s[8][4];
-    load_state_tile(state_in, state_head_off, j0, v0, k0, gid, tig, s);
+    fv8 s[4];
+    load_state_tile(state_in, state_head_off, j0, v0, k0, lane, s);
 
     __shared__ PrefillSmem smem;
-
-    const int a_row_ld = (lane & 7) + 8 * ((lane >> 3) & 1);
-    const int a_col_ld = 8 * (lane >> 4);
-    const int b_row_ld = 8 * (lane >> 4) + (lane & 7);
-    const int b_col_ld = 8 * ((lane >> 3) & 1);
 
     for (int chunk_start = 0; chunk_start < tokens; chunk_start += k_chunk) {
         const int rem = tokens - chunk_start;
@@ -875,59 +960,50 @@ prefill_chunk32_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
             const uint16_t (&al_m)[k_chunk][k_kp] = pr ? smem.u.q.lo : smem.k_lo;
             const float descale = pr ? pow2_f32(-(k_q_exp + k_k_exp)) : pow2_f32(-2 * k_k_exp);
             const int np_end = mt + 1;
+            // Site 2 (see prep_wy): A = ah_m, Bt = k_hi (plain), one fv8 per np;
+            // epilogue via the AMD accumulator map.
             for (int np = 0; np < np_end; ++np) {
-                float c0[4] = {};
-                float c1[4] = {};
+                fv8 c = wmma_fv8_zero();
 #pragma unroll
                 for (int kk = 0; kk < k_head_dim / 16; ++kk) {
-                    uint32_t ah[4], al[4], bh[4], bl[4];
-                    ldmatrix_x4(ah, &ah_m[16 * mt + a_row_ld][16 * kk + a_col_ld]);
-                    ldmatrix_x4(al, &al_m[16 * mt + a_row_ld][16 * kk + a_col_ld]);
-                    ldmatrix_x4(bh, &smem.k_hi[16 * np + b_row_ld][16 * kk + b_col_ld]);
-                    ldmatrix_x4(bl, &smem.k_lo[16 * np + b_row_ld][16 * kk + b_col_ld]);
-                    mma3_f16(c0, ah, al, bh[0], bh[1], bl[0], bl[1]);
-                    mma3_f16(c1, ah, al, bh[2], bh[3], bl[2], bl[3]);
+                    const hv16 ah = ldmatrix_x4(&ah_m[16 * mt][16 * kk], k_kp, lane);
+                    const hv16 al = ldmatrix_x4(&al_m[16 * mt][16 * kk], k_kp, lane);
+                    const hv16 bh = ldmatrix_x4(&smem.k_hi[16 * np][16 * kk], k_kp, lane);
+                    const hv16 bl = ldmatrix_x4(&smem.k_lo[16 * np][16 * kk], k_kp, lane);
+                    mma3_f16(c, ah, al, bh, bl);
                 }
-                const float* cs[2] = {c0, c1};
 #pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int q_i = 0; q_i < 4; ++q_i) {
-                        const int t = 16 * mt + gid + 8 * (q_i >> 1);
-                        const int i = 16 * np + 8 * nt + 2 * tig + (q_i & 1);
-                        if (pr == 0) {
-                            if (i < t) {
-                                smem.g.gram.a_mat[t][i] =
-                                    smem.beta[t] * expf(smem.cg[t] - smem.cg[i]) *
-                                    (cs[nt][q_i] * descale);
-                            }
-                        } else if (i <= t) {
-                            smem.g.gram.p_mat[t][i] =
-                                expf(smem.cg[t] - smem.cg[i]) * (cs[nt][q_i] * descale);
+                for (int r = 0; r < 8; ++r) {
+                    const int t = 16 * mt + wmma_acc_m(r, lane);
+                    const int i = 16 * np + wmma_acc_n(r, lane);
+                    if (pr == 0) {
+                        if (i < t) {
+                            smem.g.gram.a_mat[t][i] = smem.beta[t] * expf(smem.cg[t] - smem.cg[i]) *
+                                                      (c[r] * descale);
                         }
+                    } else if (i <= t) {
+                        smem.g.gram.p_mat[t][i] = expf(smem.cg[t] - smem.cg[i]) * (c[r] * descale);
                     }
                 }
             }
         }
 
-        float xt[4][4] = {};
-        float qs[4][4] = {};
-        mma_state_kq(s, smem.k_hi, smem.k_lo, smem.u.q.hi, smem.u.q.lo, k0, b_row_ld, b_col_ld,
-                     xt, qs);
+        fv8 xt[2];
+        fv8 qs[2];
+        mma_state_kq(s, smem.k_hi, smem.k_lo, smem.u.q.hi, smem.u.q.lo, k0, smem.mma_hi[wid],
+                     smem.mma_lo[wid], lane, xt, qs);
         __syncthreads();
 
         if (w_k == 1) {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                smem.u.p2.x_red[v0 + gid][t0] = xt[nt][0];
-                smem.u.p2.x_red[v0 + gid][t0 + 1] = xt[nt][1];
-                smem.u.p2.x_red[v0 + gid + 8][t0] = xt[nt][2];
-                smem.u.p2.x_red[v0 + gid + 8][t0 + 1] = xt[nt][3];
-                smem.u.p2.qs_red[v0 + gid][t0] = qs[nt][0];
-                smem.u.p2.qs_red[v0 + gid][t0 + 1] = qs[nt][1];
-                smem.u.p2.qs_red[v0 + gid + 8][t0] = qs[nt][2];
-                smem.u.p2.qs_red[v0 + gid + 8][t0 + 1] = qs[nt][3];
+            for (int np = 0; np < 2; ++np) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = wmma_acc_m(r, lane);
+                    const int col = 16 * np + wmma_acc_n(r, lane);
+                    smem.u.p2.x_red[v0 + row][col] = xt[np][r];
+                    smem.u.p2.qs_red[v0 + row][col] = qs[np][r];
+                }
             }
             if (wid == 1) {
                 float tv[k_chunk];
@@ -966,21 +1042,21 @@ prefill_chunk32_kernel(const __hip_bfloat16* __restrict__ q, const __hip_bfloat1
         __syncthreads();
 
         if (w_k == 0) {
-            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, gid, tig, lane, xt, qs,
+            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, lane, xt, qs,
                                smem.u.p2.x_red, smem.u.p2.qs_red, smem.v, smem.beta, smem.exp_cg,
                                smem.exp_dec, smem.u.p2.t_hi, smem.u.p2.t_lo, smem.u.p2.p_hi,
                                smem.u.p2.p_lo, smem.inv_st, smem.inv_sp, out, smem.g.dd.hi,
-                               smem.g.dd.lo, smem.inv_sdd[w_v]);
+                               smem.g.dd.lo, smem.inv_sdd[w_v], smem.mma_hi[wid], smem.mma_lo[wid]);
         }
         __syncthreads();
 
-        update_state_tile(smem.g.dd.hi, smem.g.dd.lo, smem.k_hi, smem.k_lo, v0, k0, a_row_ld,
-                          a_col_ld, smem.inv_sdd[w_v], expf(smem.cg[valid - 1]), s);
+        update_state_tile(smem.g.dd.hi, smem.g.dd.lo, smem.k_hi, smem.k_lo, v0, k0, lane,
+                          smem.inv_sdd[w_v], expf(smem.cg[valid - 1]), s);
 
         if (chunk_start + k_chunk < tokens) __syncthreads();
     }
 
-    store_state_tile(state_out, state_head_off, j0, v0, k0, gid, tig, s);
+    store_state_tile(state_out, state_head_off, j0, v0, k0, lane, s);
 }
 
 template <class StateT, class OutT, bool k_tiled_heads>

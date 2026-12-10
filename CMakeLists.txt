@@ -340,6 +340,10 @@ if(SEPPIA_ENABLE_HIP)
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common_hip seppia_core_hip)
     target_compile_definitions(seppia_kernels_${_klib} PUBLIC SEPPIA_HIP_BACKEND=1)
   endforeach()
+  # Phase-3 gdn WMMA port: enable the chunked-prefill tensor-core path
+  # (head_dim==128) for the gdn kernel library only. Other kernels keep their
+  # TC paths gated off (SEPPIA_HIP_ENABLE_TC undefined there).
+  target_compile_definitions(seppia_kernels_gdn_hip PRIVATE SEPPIA_HIP_ENABLE_TC=1)
 
   # --- P3.2: HIP application layer (engine / model / CLI) ------------------
   # Mirrors the CUDA block below; added incrementally as each layer is ported so
