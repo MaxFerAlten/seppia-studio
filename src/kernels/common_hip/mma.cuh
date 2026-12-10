@@ -2,13 +2,93 @@
 
 #include <hip/hip_runtime.h>
 
-// HIP phase 2: tensor-core MMA wrappers are CUDA/PTX (mma.sync, ldmatrix,
-// movmatrix) with no AMD equivalents in this codebase, and amdclang++ does
-// not define __CUDA_ARCH__ (verified on gfx1100, ROCm 7.16), so the PTX here
-// would not compile. TC paths must be gated OFF at call sites
-// (SEPPIA_HIP_ENABLE_TC stays undefined); this stub intentionally provides
-// nothing, so an ungated TC call site fails loudly instead of misbehaving.
+#include <cstdint>
+
+// HIP phase 3 (WMMA port): AMD wave32 WMMA primitive layer for gfx1100 (RDNA3)
+// and gfx12xx (RDNA4). Verified available on gfx1100 (ROCm 7.2.4):
+//   f16:  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(hv16, hv16, fv8) -> fv8
+//   bf16: __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bv16, bv16, fv8) -> fv8
+//   i8:   __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(bool, iv4, bool, iv4, iv8, bool) -> iv8
+//   i4:   __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(...) (6-arg, same shape)
+// (gfx12-only extras — fp8_fp8, iu8-k32 — are gated separately at call sites.)
 //
-// smem_addr() (__cvta_generic_to_shared) has no HIP equivalent and no live
-// HIP callers: its users (dense gates/router, moe wgemm) sit behind
-// #if __CUDA_ARCH__ >= 900 guards, which are dead on AMD.
+// Fragment / accumulator layouts mirror the proven dflash2 pattern
+// (hy4flash/run/mla_attn.hip.cpp, gfx11 branch):
+//   accumulator: lane L, register r holds C[acc_m(r,L)][acc_n(r,L)] with
+//     acc_m(r,L) = 2*r + (L>>4),  acc_n(r,L) = L & 15;
+//   A/B fragments: 16 consecutive elements per lane, loaded from LDS
+//     (wmma_ld_hv16 / wmma_ld_bv16 / wmma_ld_iv4). For C = A @ B with A stored
+//     row-major A[i*16+k] and B stored TRANSPOSED Bt[j*16+k] = B[k][j], lane L
+//     loads A row (L&15) and Bt row (L&15); the wave32 WMMA crossbar routes the
+//     fragments and the hi = L>>4 half selects even/odd accumulator rows.
+//
+// No AMD analogs for ldmatrix / movmatrix / cp.async: use the manual LDS loads
+// here (and common_hip/cp_async.cuh for the global->shared copy path).
+//
+// TC call sites stay gated OFF (SEPPIA_HIP_ENABLE_TC undefined) until the
+// per-kernel ports flip them; this layer is the building block, not yet wired
+// into the kernels. The MOE wgemm paths still zero-stub (tc_stubs.cuh) and are
+// ported separately.
+
+namespace seppia::kernels {
+
+// AMD wave32 WMMA fragment / accumulator vector types (16x16x16 tiles).
+typedef _Float16 hv16 __attribute__((ext_vector_type(16)));
+typedef short bv16 __attribute__((ext_vector_type(16)));  // bf16 bits as short
+typedef float fv8 __attribute__((ext_vector_type(8)));
+typedef int iv4 __attribute__((ext_vector_type(4)));  // 16 int8 packed
+typedef int iv8 __attribute__((ext_vector_type(8)));
+typedef unsigned u32x8 __attribute__((ext_vector_type(8)));
+
+// Accumulator element (row, col) held by `lane` in register r (0..7).
+__device__ __forceinline__ int wmma_acc_m(int r, int lane) { return 2 * r + (lane >> 4); }
+__device__ __forceinline__ int wmma_acc_n(int r, int lane) { return lane & 15; }
+
+// Load 16 consecutive _Float16 (32 bytes) from LDS/pointer into an f16 fragment.
+__device__ __forceinline__ hv16 wmma_ld_hv16(const void* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    const u32x8 v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(hv16, v);
+}
+
+// Load 16 consecutive bf16 (32 bytes) into a bf16 fragment (bits as short).
+__device__ __forceinline__ bv16 wmma_ld_bv16(const void* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    const u32x8 v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(bv16, v);
+}
+
+// Load 16 consecutive int8 (16 bytes) into an i8 fragment.
+__device__ __forceinline__ iv4 wmma_ld_iv4(const void* p) {
+    return *reinterpret_cast<const iv4*>(p);
+}
+
+// f16 WMMA: c += a @ b (16x16x16, f16 operands, f32 accumulator).
+__device__ __forceinline__ fv8 wmma_f16_16x16x16(hv16 a, hv16 b, fv8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+// bf16 WMMA: c += a @ b (16x16x16, bf16 operands, f32 accumulator).
+__device__ __forceinline__ fv8 wmma_bf16_16x16x16(bv16 a, bv16 b, fv8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+// int8 WMMA: c += a @ b (16x16x16, s8/u8 operands, s32 accumulator).
+// 6-arg form with op_sel flags. VERIFIED on gfx1100 (ROCm 7.2.4) by the
+// wmma oracle: (true, a, true, b, c, false) reproduces the scalar reference
+// EXACTLY (0/256 mismatches) with the same layout as the f16/bf16 path
+// (A row-major, B transposed, lane loads row lane&15). Flag sweep probe
+// probes/wmma_i8_sweep.hip: only a_sel=b_sel=true matches; dflash2's
+// production kernel (ink_hip_common.hip.h wmma_i8_k16_g11) uses the same
+// pair. (sk_bench's (false,...,true,...) is a synthetic peak benchmark
+// with garbage operands — no correctness semantics.)
+__device__ __forceinline__ iv8 wmma_iu8_16x16x16(iv4 a, iv4 b, iv8 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+
+__device__ __forceinline__ fv8 wmma_fv8_zero() { return fv8{0, 0, 0, 0, 0, 0, 0, 0}; }
+__device__ __forceinline__ iv8 wmma_iv8_zero() { return iv8{0, 0, 0, 0, 0, 0, 0, 0}; }
+
+}  // namespace seppia::kernels
