@@ -672,6 +672,11 @@ if(SEPPIA_BUILD_TESTS)
     # HIP builds — not needed by this wave.
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp
                     seppia_kernels_moe_hip seppia_gpu_hip seppia_models_common_host)
+    # Phase 3B: generic wgemm body (AMD WMMA port) — small hand-routed shapes
+    # that fit alongside a live engine (the moe_experts prefill section needs
+    # several hundred MB -> strata window).
+    seppia_add_test(l0 kernels_wgemm tests/l0/kernels_wgemm.cpp
+                    seppia_kernels_moe_hip seppia_gpu_hip seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp
                     seppia_kernels_moe_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp
@@ -691,7 +696,7 @@ if(SEPPIA_BUILD_TESTS)
                     seppia_gpu_hip seppia_models_common_host)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp
                     seppia_kernels_head_hip seppia_kernels_dense_hip seppia_gpu_hip)
-    foreach(_t kernels_moe_experts kernels_moe_cache kernels_gdn kernels_dense_gemv
+    foreach(_t kernels_moe_experts kernels_wgemm kernels_moe_cache kernels_gdn kernels_dense_gemv
                kernels_attn_decode kernels_attn_lb kernels_attn_prefill kernels_gqa_qsa
                kernels_bitlock kernels_pruned_unembed)
       target_include_directories(test_${_t} PRIVATE

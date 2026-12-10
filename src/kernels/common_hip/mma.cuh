@@ -82,10 +82,45 @@ __device__ __forceinline__ bv16 wmma_ld_bv16(const uint16_t* p) {
     return __builtin_bit_cast(bv16, v);
 }
 
+// Load a 16-element f16 fragment from TWO 16B chunk addresses. For swizzled
+// LDS tiles (wgemm A staging) the two 8-element chunks of a k-step occupy
+// adjacent-but-possibly-swapped 16B slots (chunk ^ (row & 7)), so a single
+// 32B load (wmma_ld_hv16, contiguous rows) would scramble k order; this
+// variant loads each chunk from its own swizzled address and assembles them
+// in k order. p0 = k 0..7, p1 = k 8..15; both MUST be 16B aligned. The
+// uint16_t* parameter type is the convention for offset-based LDS addressing
+// (bit-compatible with _Float16*/bf16-bits pointers; cf. wmma_ld_bv16_chunks).
+__device__ __forceinline__ hv16 wmma_ld_hv16_chunks(const uint16_t* p0, const uint16_t* p1) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p0);
+    const uint4 b = *reinterpret_cast<const uint4*>(p1);
+    const u32x8 v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(hv16, v);
+}
+
+// Same two-chunk swizzled load as wmma_ld_hv16_chunks, for bf16 fragments
+// (bits as short). p0 = k 0..7, p1 = k 8..15; both MUST be 16B aligned.
+__device__ __forceinline__ bv16 wmma_ld_bv16_chunks(const uint16_t* p0, const uint16_t* p1) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p0);
+    const uint4 b = *reinterpret_cast<const uint4*>(p1);
+    const u32x8 v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(bv16, v);
+}
+
 // Load 16 consecutive int8 (16 bytes) into an i8 fragment.
 // `p` MUST be 16-byte aligned (emits one 128-bit load; see wmma_ld_hv16).
 __device__ __forceinline__ iv4 wmma_ld_iv4(const int8_t* p) {
     return *reinterpret_cast<const iv4*>(p);
+}
+
+// Pack 8 consecutive uint32 words (each = 2 consecutive bf16, low half = even
+// k, as produced by decode_row_chunk32) into a bf16 fragment in k order 0..15.
+// The wgemm B path decodes one column's 32 k into 16 such words; each 16-k
+// step's fragment is words [8*sk .. 8*sk+7] of that array.
+__device__ __forceinline__ bv16 wmma_bv16_pack_at(const uint32_t* w, int base) {
+    u32x8 v;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = w[base + j];
+    return __builtin_bit_cast(bv16, v);
 }
 
 // f16 WMMA: c += a @ b (16x16x16, f16 operands, f32 accumulator).

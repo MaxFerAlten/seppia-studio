@@ -14,6 +14,12 @@
 #define SEPPIA_INLINE_LAMBDA
 #endif
 
+// Phase 3B: the generic wgemm body uses the AMD wave32 WMMA path
+// (common_hip/mma.cuh, oracle-verified on gfx1100). The original NVIDIA
+// mma.m16n8k16 body stays under #else as the reference/rollback — on HIP it
+// is zero-stubbed via tc_stubs.cuh while SEPPIA_HIP_ENABLE_TC is off.
+#define SEPPIA_WGMM_WMMA 1
+
 namespace seppia::kernels::moe {
 namespace {
 
@@ -140,6 +146,183 @@ __device__ __forceinline__ void load_w_stage_8bit(unsigned char* w_smem, uint32_
     }
 }
 
+#if defined(SEPPIA_WGMM_WMMA)
+// AMD wave32 WMMA port (phase 3B) — same staging/decode/epilogue semantics as
+// the NVIDIA body in the #else branch, with the fragment plumbing re-laid out
+// for the 16x16x16 wave32 WMMA (common_hip/mma.cuh, oracle-verified on
+// gfx1100):
+//   - A fragment: lane L loads row (L&15) of the mt tile from the swizzled
+//     LDS tile as TWO 16B chunk loads (wmma_ld_bv16_chunks — activations are
+//     bf16) — the chunk swizzle may swap the two 8-element chunks' slots, so
+//     a single 32B load would scramble k order.
+//   - B fragment: decode is re-assigned so lane L decodes column (L&15) of
+//     the warp's 16-column tile (the NVIDIA body decoded column t>>2 per nt
+//     with 4x lane redundancy; now 2x and half the decode calls). Each
+//     decode emits 32 k in order (uint32 j = k {2j, 2j+1}), so a k-step's
+//     fragment is w16[8*sk .. 8*sk+7] packed by wmma_bv16_pack_at — no sel4,
+//     no shuffles, no LDS staging for B.
+//   - One wmma_bf16_16x16x16 per (k-step, mt) replaces the two m16n8k16
+//     calls: the 16-wide B fragment covers both old n=8 tiles (gate+up in
+//     split mode, adjacent pairs in interleaved/down mode).
+//   - Accumulator: one fv8 per mt (was float[2][4]). The epilogue is
+//     shuffle-based: the output pairing needs C[i][j+1] (interleaved/down)
+//     or C[i][j+8] (split gate/up), each one __shfl from a same-half lane —
+//     no LDS round-trip (a shared tile would race across warps; a per-warp
+//     tile would not fit the LDS budget at k_tm=128).
+template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
+          int k_tm, bool k_softcap>
+__device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g) {
+    const int k_cols = k_k > 0 ? k_k : g.k;
+    const int n_ks = k_cols / k_bk;
+    const int ne = k_mode == WgemmMode::up ? 2 * (kI > 0 ? kI : g.inter) : (kH > 0 ? kH : g.hidden);
+    const int ntiles_n = kH > 0 ? (ne / k_tn) : ((ne + k_tn - 1) / k_tn);
+    const std::size_t rb = expert_row_bytes(k_fmt, k_cols);
+
+    __shared__ __align__(128) uint16_t a_smem[k_tm * k_bk];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int tile_idx = blockIdx.x / ntiles_n;
+    if (tile_idx >= *g.w.tiles_n) return;
+    const TileDesc tile = g.w.tiles[tile_idx];
+    const int e = tile.expert;
+    const int pb = tile.pair_begin;
+    const int n = tile.pairs;
+    const int n_tile = blockIdx.x % ntiles_n;
+    const int n0 = n_tile * k_tn;
+    const int mact = min((n + 15) / 16, k_tm / 16);
+
+    // AMD B fragment: lane L carries column (L&15) of the warp's 16-column
+    // tile, so the decode is assigned per (lane&15). Split up-mode packs the
+    // gate column j (0..7) and the up column j+8 into the SAME 16-wide tile;
+    // the epilogue reads the pair back from LDS.
+    const int colA = lane & 15;
+    std::size_t global_row = 0;
+    if constexpr (k_mode == WgemmMode::up && k_split) {
+        const int pair_row = n_tile * 64 + warp * 8 + (colA & 7);
+        const int inter_init = kI > 0 ? kI : g.inter;
+        const int clamped = (kH == 0 && pair_row >= inter_init) ? 0 : pair_row;
+        global_row = static_cast<std::size_t>(e) * ne +
+                     (colA < 8 ? clamped : inter_init + clamped);
+    } else {
+        const int raw_row = n0 + warp * 16 + colA;
+        global_row = static_cast<std::size_t>(e) * ne +
+                     ((kH == 0 && raw_row >= ne) ? 0 : raw_row);
+    }
+
+    const uint16_t* arow[k_tm / 32];
+#pragma unroll
+    for (int i = 0; i < k_tm / 32; ++i) {
+        const int r = (tid >> 3) + 32 * i;
+        const int rr = r < n ? r : 0;
+        if constexpr (k_mode == WgemmMode::up) {
+            arow[i] = g.a + static_cast<std::size_t>(g.w.pair_token[pb + rr]) * k_cols;
+        } else {
+            arow[i] = g.a + static_cast<std::size_t>(pb + rr) * k_cols;
+        }
+    }
+
+    fv8 acc[k_tm / 16];
+#pragma unroll
+    for (int mt = 0; mt < k_tm / 16; ++mt) acc[mt] = wmma_fv8_zero();
+
+    const int rowA = lane & 15;  // A-fragment row within the mt tile
+    for (int ks = 0; ks < n_ks; ++ks) {
+#pragma unroll
+        for (int i = 0; i < k_tm / 32; ++i) {
+            const int r = (tid >> 3) + 32 * i;
+            const int ch = tid & 7;
+            auto* dst = reinterpret_cast<uint4*>(a_smem + swizzle_chunk<k_kch>(r, ch));
+            if (r < n) {
+                *dst = *reinterpret_cast<const uint4*>(arow[i] + ks * k_bk + ch * 8);
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int chunk32 = ks * 2 + sub;
+            uint32_t w16[16];
+            decode_row_chunk32<k_fmt>(g.codes + global_row * rb, g.scales, g.factors, e,
+                                      global_row, k_cols, chunk32, w16);
+#pragma unroll
+            for (int sk = 0; sk < 2; ++sk) {
+                const int kk = sub * 2 + sk;
+                // B fragment: 16 consecutive k of column (lane&15), k order.
+                const bv16 bf = wmma_bv16_pack_at(w16, sk * 8);
+                // A fragment addresses: the two swizzled 16B chunks of this
+                // k-step in row (lane&15) of the mt tile (element offsets).
+                const uint32_t a_e0 = static_cast<uint32_t>(swizzle_chunk<k_kch>(rowA, kk * 2));
+                const uint32_t a_e1 = static_cast<uint32_t>(swizzle_chunk<k_kch>(rowA, kk * 2 + 1));
+#pragma unroll
+                for (int mt = 0; mt < k_tm / 16; ++mt) {
+                    if (mt >= mact) break;
+                    const uint32_t mtb = static_cast<uint32_t>(mt * 16 * k_bk);
+                    const bv16 af = wmma_ld_bv16_chunks(a_smem + a_e0 + mtb, a_smem + a_e1 + mtb);
+                    acc[mt] = wmma_bf16_16x16x16(af, bf, acc[mt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: shuffle-based — no LDS round-trip. (A single shared tile
+    // would race: all 8 warps write their mt tiles to the same a_smem
+    // region; a per-warp tile would not fit the LDS budget at k_tm=128.)
+    // Lane L holds C[i][j] for i = 2r+(L>>4), j = L&15 in acc[mt][r]; the
+    // output pairing needs C[i][j+1] (interleaved/down uint32 pairs) or
+    // C[i][j+8] (split gate/up) — one __shfl from a same-half-warp lane
+    // each. Shuffles run unconditionally (no divergent control flow around
+    // them); stores are guarded. width=32 shuffles assume wave32-subgroup
+    // semantics (srcLane within the 32-lane group); verified on gfx1100.
+    const int jA = lane & 15;  // tile-local column
+    const int halfA = lane >> 4;
+#pragma unroll
+    for (int mt = 0; mt < k_tm / 16; ++mt) {
+        if (mt >= mact) break;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int i = 2 * r + halfA;
+            const int row = mt * 16 + i;
+            const bool row_ok = row < n;
+            if constexpr (k_mode == WgemmMode::up && k_split) {
+                // Gate column j (0..7) pairs with up column j+8.
+                const float u0 = __shfl(acc[mt][r], (lane + 8) & 31, 32);
+                const int inter_ep = kI > 0 ? kI : g.inter;
+                const int pair_base = n_tile * 64 + warp * 8 + jA;
+                if (jA < 8 && row_ok && (kH > 0 || pair_base < inter_ep)) {
+                    uint16_t* dst =
+                        g.out + static_cast<std::size_t>(pb + row) * inter_ep + pair_base;
+                    dst[0] = f32_to_bf16_bits(swiglu_act<k_softcap>(acc[mt][r], u0));
+                }
+            } else if constexpr (k_mode == WgemmMode::up) {
+                // Interleaved: adjacent columns (gate, up) -> one act output.
+                const float c1 = __shfl(acc[mt][r], (lane & 15) == 15 ? lane : lane + 1, 32);
+                const int col = n0 + warp * 16 + jA;
+                if ((jA & 1) == 0 && row_ok && (kH > 0 || col < ne)) {
+                    const int inter_ep = kI > 0 ? kI : g.inter;
+                    g.out[static_cast<std::size_t>(pb + row) * inter_ep + col / 2] =
+                        f32_to_bf16_bits(swiglu_act<k_softcap>(acc[mt][r], c1));
+                }
+            } else {
+                // Down: adjacent columns -> one packed uint32 output.
+                const float c1 = __shfl(acc[mt][r], (lane & 15) == 15 ? lane : lane + 1, 32);
+                const int col = n0 + warp * 16 + jA;
+                if ((jA & 1) == 0 && row_ok && (kH > 0 || col < ne)) {
+                    const int hidden_ep = kH > 0 ? kH : g.hidden;
+                    const int dst = g.w.pair_dst[pb + row];
+                    *reinterpret_cast<uint32_t*>(g.out + static_cast<std::size_t>(dst) * hidden_ep +
+                                                 col) = pack_bf16x2(acc[mt][r], c1);
+                }
+            }
+        }
+    }
+}
+#else
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap>
 __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g) {
@@ -297,6 +480,8 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g) {
         }
     }
 }
+
+#endif  // SEPPIA_WGMM_WMMA
 
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap>
