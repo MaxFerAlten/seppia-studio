@@ -7,6 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 
+// Phase 3C: the QSA score TC kernels use the AMD wave32 WMMA port below
+// (common_hip/mma.cuh, wgemm playbook). The original CUDA/PTX bodies stay
+// under #else as a NON-COMPILED reference (their mma/ldmatrix symbols do not
+// exist in the HIP tree — undefining the macro does NOT fall back to them:
+// it fails at compile time; rollback = remove the reference bodies too).
+#define SEPPIA_HIP_QSA_WMMA 1
+
 namespace seppia::kernels::attn {
 namespace {
 
@@ -335,13 +342,155 @@ __device__ __forceinline__ void stage_qsa_q_head(uint16_t* dst, const uint16_t* 
     cp_async_commit();
 }
 
-// HIP phase 2: TC off — qsa_score_blocks_tc_kernel and
-// qsa_score_blocks_tc_prefill_kernel are CUDA/PTX (ldmatrix, mma.sync) with no
-// AMD equivalent (common_hip/mma.cuh provides nothing); they compile only under
-// SEPPIA_HIP_ENABLE_TC (phase-3 port). The scalar qsa_score_blocks_kernel,
-// the append kernels and the fused-topk path are unaffected; the TC branches
-// in qsa_index_select loud-fail instead.
-#if defined(SEPPIA_HIP_ENABLE_TC)
+// HIP phase 3C: Q@K^T bf16 scores with per-head ReLU accumulation, ported to
+// the AMD wave32 WMMA (common_hip/mma.cuh) following the wgemm playbook:
+//   - A (Q) fragment: lane L loads row (L&15) of the 16-row m-tile from the
+//     swizzled s_q as TWO 16B chunks (wmma_ld_bv16_chunks — the chunk swizzle
+//     can swap the two 8-element chunks' slots, so one 32B load would
+//     scramble k order).
+//   - B (K) fragment: lane L loads row (L&15) of the warp's 16-block n-tile
+//     from the swizzled s_k (K rows = blocks, fp8-dequantized at staging).
+//   - One wmma_bf16_16x16x16 per k-step replaces the two m16n8k16 calls.
+//   - Per head: zero acc, k-loop, then ReLU-accumulate element-wise into the
+//     fv8 total (same (i,j) layout — no cross-lane traffic); the epilogue
+//     maps total[r] = C[2r+(L>>4)][L&15] to (mi, b) directly.
+// The staging, cp_async double-buffering and sync structure are identical to
+// the NVIDIA body under #else.
+#if defined(SEPPIA_HIP_QSA_WMMA)
+__device__ __forceinline__ void qsa_score_head_wmma(const uint16_t* __restrict__ s_q,
+                                                    const uint16_t* __restrict__ s_k, int warp,
+                                                    int lane, fv8& total) {
+    const int rowA = lane & 15;
+    fv8 acc = wmma_fv8_zero();
+#pragma unroll
+    for (int kk = 0; kk < k_score_tc_dch / 2; ++kk) {
+        const uint32_t qe0 = static_cast<uint32_t>(swizzle_chunk<k_score_tc_dch>(rowA, kk * 2));
+        const uint32_t qe1 =
+            static_cast<uint32_t>(swizzle_chunk<k_score_tc_dch>(rowA, kk * 2 + 1));
+        const uint32_t ke0 =
+            static_cast<uint32_t>(swizzle_chunk<k_score_tc_dch>(warp * 16 + rowA, kk * 2));
+        const uint32_t ke1 =
+            static_cast<uint32_t>(swizzle_chunk<k_score_tc_dch>(warp * 16 + rowA, kk * 2 + 1));
+        const bv16 af = wmma_ld_bv16_chunks(s_q + qe0, s_q + qe1);
+        const bv16 bf = wmma_ld_bv16_chunks(s_k + ke0, s_k + ke1);
+        acc = wmma_bf16_16x16x16(af, bf, acc);
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) total[r] += fmaxf(acc[r], 0.0f);
+}
+
+__global__ void __launch_bounds__(k_score_tc_nt, 3)
+qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
+                           const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
+                           int compress_ratio, int64_t pos0_val,
+                           const int64_t* __restrict__ pos_dev, int max_blocks,
+                           float* __restrict__ scores, uint32_t* __restrict__ done_ctas) {
+    __shared__ __align__(128) uint16_t s_k[k_score_tc_bn * k_qsa_head_dim];
+    __shared__ __align__(128) uint16_t s_q[k_score_tc_q_slots][k_score_tc_bm * k_qsa_head_dim];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (done_ctas != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && tid < k_topk_multi_max_m) {
+        done_ctas[tid] = 0u;
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int b_first = static_cast<int>(blockIdx.x) * k_score_tc_bn;
+    const int m_base = static_cast<int>(blockIdx.y) * k_score_tc_bm;
+    const int m_end = m_base + k_score_tc_bm < m ? (m_base + k_score_tc_bm) : m;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis_max = (p0 + m_end) / compress_ratio;
+    const int n_blocks_max =
+        n_vis_max < max_blocks ? static_cast<int>(n_vis_max) : max_blocks;
+    if (b_first >= n_blocks_max) return;
+
+    // Visible-block counts for this lane's 8 accumulator rows
+    // (mi = m_base + 2r + (lane>>4)); m_base/p0 are fixed for the block.
+    const int halfA = lane >> 4;
+    int nblk[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int mi = m_base + 2 * r + halfA;
+        if (mi < m) {
+            const int64_t nv = (p0 + mi + 1) / compress_ratio;
+            nblk[r] = nv < max_blocks ? static_cast<int>(nv) : max_blocks;
+        } else {
+            nblk[r] = 0;
+        }
+    }
+
+    const bool q_resident = (q_heads <= k_score_tc_q_slots);
+    if (q_resident) {
+        for (int h = 0; h < q_heads; ++h) {
+            stage_qsa_q_head(s_q[h], q_idx, m_base, m, q_heads, h, tid);
+        }
+        cp_async_wait<0>();
+    }
+
+    const int grid_stride = static_cast<int>(gridDim.x) * k_score_tc_bn;
+    for (int b_base = b_first; b_base < n_blocks_max; b_base += grid_stride) {
+#pragma unroll
+        for (int u = 0; u < (k_score_tc_bn * (k_qsa_head_dim / 16)) / k_score_tc_nt; ++u) {
+            const int id = tid + u * k_score_tc_nt;
+            const int r = id >> 3;
+            const int c = id & 7;
+            const int b = b_base + r;
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            if (b < n_blocks_max) {
+                raw = __ldg(reinterpret_cast<const uint4*>(
+                    k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + c * 16));
+            }
+            *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c)) =
+                make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.x >> 16),
+                           fp8x::e4m3x2_to_bf16x2(raw.y & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.y >> 16));
+            *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c + 1)) =
+                make_uint4(fp8x::e4m3x2_to_bf16x2(raw.z & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.z >> 16),
+                           fp8x::e4m3x2_to_bf16x2(raw.w & 0xFFFFu),
+                           fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
+        }
+
+        fv8 total = wmma_fv8_zero();
+        if (q_resident) {
+            __syncthreads();
+            for (int h = 0; h < q_heads; ++h) {
+                qsa_score_head_wmma(s_q[h], s_k, warp, lane, total);
+            }
+        } else {
+            stage_qsa_q_head(s_q[0], q_idx, m_base, m, q_heads, 0, tid);
+            cp_async_wait<0>();
+            __syncthreads();
+            for (int h = 0; h < q_heads; ++h) {
+                const int cur = h & 1;
+                if (h + 1 < q_heads) {
+                    stage_qsa_q_head(s_q[cur ^ 1], q_idx, m_base, m, q_heads, h + 1, tid);
+                }
+                qsa_score_head_wmma(s_q[cur], s_k, warp, lane, total);
+                if (h + 1 < q_heads) {
+                    cp_async_wait<0>();
+                    __syncthreads();
+                }
+            }
+        }
+
+        const int jA = lane & 15;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int mi = m_base + 2 * r + halfA;
+            const int b = b_base + warp * 16 + jA;
+            if (b < nblk[r]) {
+                scores[static_cast<std::size_t>(mi) * max_blocks + b] =
+                    fmaxf(total[r] * k_rsqrt_d, 0.0f) + 0.0f;
+            }
+        }
+
+        if (b_base + grid_stride < n_blocks_max) __syncthreads();
+    }
+}
+#else
 __global__ void __launch_bounds__(k_score_tc_nt, 3)
 qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
@@ -489,7 +638,7 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
         if (b_base + grid_stride < n_blocks_max) __syncthreads();
     }
 }
-#endif  // SEPPIA_HIP_ENABLE_TC
+#endif  // SEPPIA_HIP_QSA_WMMA
 
 __device__ __forceinline__ void stage_qsa_q_head_64(uint16_t* dst,
                                                     const uint16_t* __restrict__ q_idx, int m_base,
@@ -509,7 +658,130 @@ __device__ __forceinline__ void stage_qsa_q_head_64(uint16_t* dst,
     cp_async_commit();
 }
 
-#if defined(SEPPIA_HIP_ENABLE_TC)
+#if defined(SEPPIA_HIP_QSA_WMMA)
+// AMD wave32 WMMA port of the prefill variant (see the decode-kernel comment
+// above): 8 warps as wm = warp>>1 (m quarter, 16 rows) x wn = warp&1 (n half,
+// 32 blocks = two 16-block WMMA n-tiles); per head two fv8 accumulators
+// (one per n-tile), ReLU-accumulated into total[2]; epilogue maps
+// total[nt2][r] = C[2r+(L>>4)][nt2*16+(L&15)] of the warp's 16x32 tile.
+__global__ void __launch_bounds__(k_score_pf_nt, 2)
+qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
+                                   const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
+                                   int compress_ratio, int64_t pos0_val,
+                                   const int64_t* __restrict__ pos_dev, int max_blocks,
+                                   float* __restrict__ scores) {
+    __shared__ __align__(128) uint16_t s_k[k_score_pf_bn * k_qsa_head_dim];
+    __shared__ __align__(128) uint16_t s_q[2][k_score_pf_bm * k_qsa_head_dim];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 1;
+    const int wn = warp & 1;
+
+    const int b_base = static_cast<int>(blockIdx.x) * k_score_pf_bn;
+    const int m_base = static_cast<int>(blockIdx.y) * k_score_pf_bm;
+    const int m_end = m_base + k_score_pf_bm < m ? (m_base + k_score_pf_bm) : m;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis_max = (p0 + m_end) / compress_ratio;
+    const int n_blocks_max =
+        n_vis_max < max_blocks ? static_cast<int>(n_vis_max) : max_blocks;
+    if (b_base >= n_blocks_max) return;
+
+    // Visible-block counts for this lane's 8 accumulator rows
+    // (mi = m_base + wm*16 + 2r + (lane>>4)).
+    const int halfA = lane >> 4;
+    int nblk[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int mi = m_base + wm * 16 + 2 * r + halfA;
+        if (mi < m) {
+            const int64_t nv = (p0 + mi + 1) / compress_ratio;
+            nblk[r] = nv < max_blocks ? static_cast<int>(nv) : max_blocks;
+        } else {
+            nblk[r] = 0;
+        }
+    }
+
+    stage_qsa_q_head_64(s_q[0], q_idx, m_base, m, q_heads, 0, tid);
+
+#pragma unroll
+    for (int u = 0; u < (k_score_pf_bn * (k_qsa_head_dim / 16)) / k_score_pf_nt; ++u) {
+        const int id = tid + u * k_score_pf_nt;
+        const int r = id >> 3;
+        const int c = id & 7;
+        const int b = b_base + r;
+        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        if (b < n_blocks_max) {
+            raw = __ldg(reinterpret_cast<const uint4*>(
+                k_pool_fp8 + static_cast<std::size_t>(b) * k_qsa_head_dim + c * 16));
+        }
+        *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c)) =
+            make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
+                       fp8x::e4m3x2_to_bf16x2(raw.x >> 16),
+                       fp8x::e4m3x2_to_bf16x2(raw.y & 0xFFFFu),
+                       fp8x::e4m3x2_to_bf16x2(raw.y >> 16));
+        *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c + 1)) =
+            make_uint4(fp8x::e4m3x2_to_bf16x2(raw.z & 0xFFFFu),
+                       fp8x::e4m3x2_to_bf16x2(raw.z >> 16),
+                       fp8x::e4m3x2_to_bf16x2(raw.w & 0xFFFFu),
+                       fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
+    }
+
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const int jA = lane & 15;
+    fv8 total[2] = {wmma_fv8_zero(), wmma_fv8_zero()};
+    for (int h = 0; h < q_heads; ++h) {
+        const int cur = h & 1;
+        if (h + 1 < q_heads) {
+            stage_qsa_q_head_64(s_q[cur ^ 1], q_idx, m_base, m, q_heads, h + 1, tid);
+        }
+        fv8 acc[2] = {wmma_fv8_zero(), wmma_fv8_zero()};
+#pragma unroll
+        for (int kk = 0; kk < k_score_tc_dch / 2; ++kk) {
+            const uint32_t qe0 = static_cast<uint32_t>(
+                swizzle_chunk<k_score_tc_dch>(wm * 16 + jA, kk * 2));
+            const uint32_t qe1 = static_cast<uint32_t>(
+                swizzle_chunk<k_score_tc_dch>(wm * 16 + jA, kk * 2 + 1));
+            const bv16 af = wmma_ld_bv16_chunks(s_q[cur] + qe0, s_q[cur] + qe1);
+#pragma unroll
+            for (int nt2 = 0; nt2 < 2; ++nt2) {
+                const uint32_t ke0 = static_cast<uint32_t>(swizzle_chunk<k_score_tc_dch>(
+                    wn * 32 + nt2 * 16 + jA, kk * 2));
+                const uint32_t ke1 = static_cast<uint32_t>(swizzle_chunk<k_score_tc_dch>(
+                    wn * 32 + nt2 * 16 + jA, kk * 2 + 1));
+                const bv16 bf = wmma_ld_bv16_chunks(s_k + ke0, s_k + ke1);
+                acc[nt2] = wmma_bf16_16x16x16(af, bf, acc[nt2]);
+            }
+        }
+#pragma unroll
+        for (int nt2 = 0; nt2 < 2; ++nt2) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) total[nt2][r] += fmaxf(acc[nt2][r], 0.0f);
+        }
+        if (h + 1 < q_heads) {
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int nt2 = 0; nt2 < 2; ++nt2) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int mi = m_base + wm * 16 + 2 * r + halfA;
+            const int b = b_base + wn * 32 + nt2 * 16 + jA;
+            if (b < nblk[r]) {
+                scores[static_cast<std::size_t>(mi) * max_blocks + b] =
+                    fmaxf(total[nt2][r] * k_rsqrt_d, 0.0f) + 0.0f;
+            }
+        }
+    }
+}
+#else
 __global__ void __launch_bounds__(k_score_pf_nt, 2)
 qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
                                    const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
@@ -630,7 +902,7 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
         }
     }
 }
-#endif  // SEPPIA_HIP_ENABLE_TC
+#endif  // SEPPIA_HIP_QSA_WMMA
 
 __device__ __forceinline__ uint64_t pack_score_block(uint32_t key, int b) {
     return (static_cast<uint64_t>(key) << 32) | (0xFFFFFFFFu - static_cast<uint32_t>(b));
@@ -1393,7 +1665,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
 
     if (grid_blocks > 0) {
         if (args.m >= k_score_pf_min_m) {
-#if defined(SEPPIA_HIP_ENABLE_TC)
+#if defined(SEPPIA_HIP_QSA_WMMA)
             const int grid_y = (args.m + k_score_pf_bm - 1) / k_score_pf_bm;
             const int raw_x = (grid_blocks + k_score_pf_bn - 1) / k_score_pf_bn;
             const dim3 grid(static_cast<unsigned>(raw_x), static_cast<unsigned>(grid_y));
@@ -1407,7 +1679,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                          "(HIP phase 2: TC off)");
 #endif
         } else if (args.m >= k_score_tc_min_m) {
-#if defined(SEPPIA_HIP_ENABLE_TC)
+#if defined(SEPPIA_HIP_QSA_WMMA)
             const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
             const int raw_x = (grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn;
             const int x_blocks =
