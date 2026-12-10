@@ -37,6 +37,17 @@ hipMemGenericAllocationHandle_t map_chunk(std::uintptr_t addr, std::size_t bytes
     hipError_t r = hipMemMap(reinterpret_cast<void*>(addr), bytes, 0, handle, 0);
     if (r != hipSuccess) {
         (void)hipMemRelease(handle);
+        if (r == hipErrorOutOfMemory) {
+            // Distinguish the two OOM flavours: hipMemCreate OOM means no device
+            // memory, while hipMemMap OOM with ample VRAM left is almost always a
+            // mapping-table problem (e.g. vm.max_map_count exhaustion after tens
+            // of thousands of small VMM maps).
+            throw std::runtime_error(
+                "hip::Heap: hipMemMap failed: hipErrorOutOfMemory (chunk bytes=" +
+                std::to_string(bytes) +
+                "; usually a fragmented mapping table / exhausted vm.max_map_count, not "
+                "VRAM - larger chunk_bytes reduces the map count)");
+        }
         check_hip(r, "hipMemMap");
     }
     hipMemAccessDesc access{};

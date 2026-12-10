@@ -1493,7 +1493,13 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
             mp.stride_bytes = stride;
             mp.heap.reserve(pool);
             const std::size_t gran = mp.heap.granularity_bytes();
-            mp.chunk_bytes = gran * 2;
+            // VMM minimum granularity is 2 MiB on NVIDIA but 4 KiB on ROCm; tying
+            // the chunk size to it would map MoE planes in 8 KiB pieces there
+            // (tens of thousands of VMAs per plane -> hipMemMap crawls and, past
+            // vm.max_map_count, fails with hipErrorOutOfMemory). Floor at the
+            // plane minimum: a no-op on CUDA (gran * 2 = 4 MiB there) and ~2 MiB
+            // chunks on HIP, matching CUDA's effective shrink granularity.
+            mp.chunk_bytes = std::max(gran * 2, k_vmm_plane_min_bytes);
             const std::size_t floor_bytes =
                 math::align_up(static_cast<std::size_t>(floor_clamped) * stride, gran);
             mp.heap.grow(floor_bytes);
