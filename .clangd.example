@@ -33,6 +33,10 @@ CompileFlags:
     - -DUTF8PROC_STATIC=1
     - -I<REPO_ROOT>/include
     - -I<REPO_ROOT>/src
+    # L0 test harness support header (tests/common/test_support.h: SEPPIA_TEST_*,
+    # seppia::test::run/k_skip_code). Test TUs include it as "test_support.h";
+    # the real build adds tests/common to the test targets' include dirs.
+    - -I<REPO_ROOT>/tests/common
     # Third-party include roots (mirror third_party/CMakeLists.txt targets:
     # nlohmann_json, httplib, utf8proc, stb, spdlog, jinja, webp, xgrammar).
     - -I<REPO_ROOT>/third_party
@@ -63,12 +67,15 @@ CompileFlags:
 # --- Toolchain-dependent sources: unparseable locally; suppress everything. --
 # HIP mirrors (*_hip dirs), CUDA device units (.cu/.cuh under the kernel
 # dirs), core+gpu CUDA/HIP glue, .cu/.hip units anywhere, model-local
-# kernel dirs, vision kernels. Plain host headers/sources under the kernel
-# dirs are NOT suppressed — they parse with the shim above; the single
-# exception is kernels/blas/blas.cpp (CUDA library API surface).
+# kernel dirs, vision kernels, and the HIP-only L0 test stand-ins
+# (tests/l0/hip_compat/* + l0_hip_shim.h — they include the real
+# hip/hip_runtime.h, absent on a machine without ROCm). Plain host
+# headers/sources under the kernel dirs are NOT suppressed — they parse
+# with the shim above; the single exception is kernels/blas/blas.cpp
+# (CUDA library API surface).
 # Patterns are full-path regexes (.* prefixes keep them working under both
 # match- and search-style PathMatch interpretation).
 If:
-  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$
+  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$|.*tests/l0/hip_compat/.*|.*tests/l0/l0_hip_shim\.h$
 Diagnostics:
   Suppress: '*'

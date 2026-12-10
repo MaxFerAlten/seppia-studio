@@ -108,6 +108,12 @@ struct __half2 {
     __half x, y;
 };
 
+// Conversion helpers used by the L0 test harness (real CUDA: inline in
+// <cuda_bf16.h>/<cuda_fp16.h>). Declaration-only; the return type is
+// truthful because host code consumes the result.
+float __bfloat162float(__nv_bfloat16);
+float __half2float(__half);
+
 // Toolkit version guard identifier used by a few host #ifs. Value is
 // arbitrary-but-plausible; it only steers local preprocessor branches.
 #ifndef CUDART_VERSION
@@ -124,6 +130,9 @@ cudaError_t cudaMemset(...);
 cudaError_t cudaMemGetInfo(...);
 cudaError_t cudaGetLastError(...);
 cudaError_t cudaPeekAtLastError(...);
+cudaError_t cudaGetDeviceCount(...);
+cudaError_t cudaSetDevice(...);
+cudaError_t cudaStreamSynchronize(...);
 const char* cudaGetErrorName(...);
 const char* cudaGetErrorString(...);
 cudaError_t cudaDeviceSetLimit(...);
