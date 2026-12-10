@@ -69,13 +69,16 @@ CompileFlags:
 # dirs), core+gpu CUDA/HIP glue, .cu/.hip units anywhere, model-local
 # kernel dirs, vision kernels, and the HIP-only L0 test stand-ins
 # (tests/l0/hip_compat/* + l0_hip_shim.h — they include the real
-# hip/hip_runtime.h, absent on a machine without ROCm). Plain host
+# hip/hip_runtime.h, absent on a machine without ROCm). Also HIP-only
+# application-layer files from the P3.2 port (engine/hip, tier/hip,
+# models/common/edit_hip.cpp) — pure HIP mirrors of their CUDA originals,
+# unparseable without ROCm. Plain host
 # headers/sources under the kernel dirs are NOT suppressed — they parse
 # with the shim above; the single exception is kernels/blas/blas.cpp
 # (CUDA library API surface).
 # Patterns are full-path regexes (.* prefixes keep them working under both
 # match- and search-style PathMatch interpretation).
 If:
-  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$|.*tests/l0/hip_compat/.*|.*tests/l0/l0_hip_shim\.h$
+  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*engine/hip/.*|.*tier/hip/.*|.*models/common/edit_hip\.cpp$|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$|.*tests/l0/hip_compat/.*|.*tests/l0/l0_hip_shim\.h$
 Diagnostics:
   Suppress: '*'
