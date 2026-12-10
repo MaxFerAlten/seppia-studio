@@ -298,12 +298,16 @@ int main() {
         test_gqa_pf_dense(gpu, 5, 0, 8, 2, kv::Format::bf16, 405);
         // Sparse (QSA selected-blocks + tail) mixed with the dense budget
         // prefix: mixed split, sparse-only with a pos0 prefix, fp8 KV, gqa=1,
-        // and two q-groups (gqa=16 -> grid.z = 2).
+        // two q-groups (gqa=16 -> grid.z = 2), and a multi-chunk slot loop
+        // (total_slots > 64 -> warp0 carries online-softmax state across two
+        // 16-slot chunks — the production main path, where Qwen4's
+        // indexer_budget=2048 / ratio=4 gives ~32 chunks per warp).
         test_gqa_pf_sparse(gpu, 32, 0, 8, 2, 4, 4, kv::Format::bf16, 411);
         test_gqa_pf_sparse(gpu, 16, 100, 8, 2, 6, 4, kv::Format::bf16, 412);
         test_gqa_pf_sparse(gpu, 32, 0, 8, 2, 4, 4, kv::Format::fp8, 413);
         test_gqa_pf_sparse(gpu, 16, 0, 2, 2, 3, 4, kv::Format::bf16, 414);
         test_gqa_pf_sparse(gpu, 12, 0, 16, 1, 2, 4, kv::Format::bf16, 415);
+        test_gqa_pf_sparse(gpu, 8, 64, 8, 2, 17, 4, kv::Format::bf16, 416);
         return true;
     });
 }
