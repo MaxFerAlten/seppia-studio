@@ -851,6 +851,9 @@ if(SEPPIA_BUILD_TESTS)
     # L4: CrossPassMixer (full-width RMSNorm 8192 + rank-56 low-rank delta).
     seppia_add_test(l0 kernels_loop_mixer tests/l0/kernels_loop_mixer.cpp
                     seppia_kernels_loop_hip seppia_gpu_hip)
+    # L3: LoRA apply (x -> rank -> y) + coda cd_omega sticky-flag scale.
+    seppia_add_test(l0 kernels_loop_lora tests/l0/kernels_loop_lora.cpp
+                    seppia_kernels_loop_hip seppia_gpu_hip)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp
                     seppia_kernels_dense_hip seppia_gpu_hip seppia_models_common_host)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp
@@ -867,7 +870,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp
                     seppia_kernels_head_hip seppia_kernels_dense_hip seppia_gpu_hip)
     foreach(_t kernels_moe_experts kernels_wgemm kernels_qsa_tc kernels_gqa_pf kernels_gqa_dec
-               kernels_moe_cache kernels_gdn kernels_loop_mixer kernels_dense_gemv
+               kernels_moe_cache kernels_gdn kernels_loop_mixer kernels_loop_lora kernels_dense_gemv
                kernels_attn_decode kernels_attn_lb
                kernels_attn_prefill kernels_gqa_qsa kernels_bitlock kernels_pruned_unembed)
       target_include_directories(test_${_t} PRIVATE

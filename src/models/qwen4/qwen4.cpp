@@ -288,8 +288,15 @@ void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
     }
 }
 
-void Qwen4Runtime::allocate_state(int ctx_tokens) {
+void Qwen4Runtime::allocate_state(int ctx_tokens, int loop_passes) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4: ctx_tokens must be >= 16");
+    SEPPIA_CHECK(loop_passes >= 1, "qwen4: loop_passes must be >= 1");
+    state_->loop_passes = loop_passes;
+    // Per-pass state slots: pass 0 keeps [0, num_gdn)/[0, num_full); each extra
+    // loop pass reserves k_core_gdn_count / k_core_qsa_count slots. With T==1
+    // these counts equal the base ones, so every allocation below is identical.
+    const int gdn_slots = state_->num_gdn + (loop_passes - 1) * k_core_gdn_count;
+    const int qsa_slots = state_->num_full + (loop_passes - 1) * k_core_qsa_count;
     state_->max_ctx = ctx_tokens;
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -304,7 +311,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     const std::size_t tail_b =
         static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
 
-    for (int f = 0; f < state_->num_full; ++f) {
+    SEPPIA_CHECK(qsa_slots <= kv::k_max_full_visits,
+                 "qwen4: per-pass QSA slots exceed kv::k_max_full_visits");
+    for (int f = 0; f < qsa_slots; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         state_->kv_k_heaps[fi].release();
         state_->kv_v_heaps[fi].release();
@@ -324,14 +333,23 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->qsa_pool_heaps[fi].reserve(max_b.pool);
         state_->qsa_k_pool[f] = reinterpret_cast<uint8_t*>(state_->qsa_pool_heaps[fi].base());
     }
+    // Extra loop-pass slots are outside the kv-grow window that maps the base
+    // slots lazily; map them fully so they are addressable immediately.
+    for (int f = state_->num_full; f < qsa_slots; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        state_->kv_k_heaps[fi].grow(max_b.k);
+        state_->kv_v_heaps[fi].grow(max_b.v);
+        if (max_b.aux > 0) state_->kv_aux_heaps[fi].grow(max_b.aux);
+        state_->qsa_pool_heaps[fi].grow(max_b.pool);
+    }
 
     if (sealed) {
         Bump b = Bump::measure();
-        std::vector<std::size_t> ks_off(static_cast<std::size_t>(state_->num_full));
-        std::vector<std::size_t> vs_off(static_cast<std::size_t>(state_->num_full));
-        std::vector<std::size_t> kw_off(static_cast<std::size_t>(state_->num_full));
-        std::vector<std::size_t> vw_off(static_cast<std::size_t>(state_->num_full));
-        for (int f = 0; f < state_->num_full; ++f) {
+        std::vector<std::size_t> ks_off(static_cast<std::size_t>(qsa_slots));
+        std::vector<std::size_t> vs_off(static_cast<std::size_t>(qsa_slots));
+        std::vector<std::size_t> kw_off(static_cast<std::size_t>(qsa_slots));
+        std::vector<std::size_t> vw_off(static_cast<std::size_t>(qsa_slots));
+        for (int f = 0; f < qsa_slots; ++f) {
             const auto fi = static_cast<std::size_t>(f);
             ks_off[fi] = model::bump_offset(b, sb, k_align_bytes);
             vs_off[fi] = model::bump_offset(b, sb, k_align_bytes);
@@ -339,7 +357,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             vw_off[fi] = model::bump_offset(b, wb, k_align_bytes);
         }
         state_->kv_fixed_arena.resize(b.used_bytes(k_align_bytes));
-        for (int f = 0; f < state_->num_full; ++f) {
+        for (int f = 0; f < qsa_slots; ++f) {
             const auto fi = static_cast<std::size_t>(f);
             state_->kv_k_sink[f] = state_->kv_fixed_arena.at(ks_off[fi]);
             state_->kv_v_sink[f] = state_->kv_fixed_arena.at(vs_off[fi]);
@@ -347,7 +365,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             state_->kv_v_win[f] = state_->kv_fixed_arena.at(vw_off[fi]);
         }
     } else {
-        for (int f = 0; f < state_->num_full; ++f) {
+        for (int f = 0; f < qsa_slots; ++f) {
             state_->kv_k_sink[f] = nullptr;
             state_->kv_v_sink[f] = nullptr;
             state_->kv_k_win[f] = nullptr;
@@ -357,12 +375,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
     {
         Bump b = Bump::measure();
-        std::vector<std::size_t> t_off(static_cast<std::size_t>(state_->num_full));
-        for (int f = 0; f < state_->num_full; ++f) {
+        std::vector<std::size_t> t_off(static_cast<std::size_t>(qsa_slots));
+        for (int f = 0; f < qsa_slots; ++f) {
             t_off[static_cast<std::size_t>(f)] = model::bump_offset(b, tail_b, k_align_bytes);
         }
         state_->qsa_tail_arena.resize(b.used_bytes(k_align_bytes));
-        for (int f = 0; f < state_->num_full; ++f) {
+        for (int f = 0; f < qsa_slots; ++f) {
             state_->qsa_k_tail[f] = reinterpret_cast<float*>(
                 state_->qsa_tail_arena.at(t_off[static_cast<std::size_t>(f)]));
         }
@@ -395,21 +413,42 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t conv_b = gdn_conv_layer_elems(model_) * sizeof(float);
         const std::size_t rec_b = gdn_rec_layer_elems(model_) * sizeof(float);
         Bump b = Bump::measure();
-        std::vector<std::size_t> c_off(static_cast<std::size_t>(state_->num_gdn));
-        std::vector<std::size_t> r_off(static_cast<std::size_t>(state_->num_gdn));
-        for (int g = 0; g < state_->num_gdn; ++g) {
+        std::vector<std::size_t> c_off(static_cast<std::size_t>(gdn_slots));
+        std::vector<std::size_t> r_off(static_cast<std::size_t>(gdn_slots));
+        for (int g = 0; g < gdn_slots; ++g) {
             c_off[static_cast<std::size_t>(g)] = model::bump_offset(b, conv_b, k_align_bytes);
             r_off[static_cast<std::size_t>(g)] = model::bump_offset(b, rec_b, k_align_bytes);
         }
         const std::size_t pl = b.used_bytes(k_align_bytes);
         state_->gdn_arena.resize(pl);
-        state_->gdn_conv.resize(static_cast<std::size_t>(state_->num_gdn));
-        state_->gdn_rec.resize(static_cast<std::size_t>(state_->num_gdn));
-        for (int g = 0; g < state_->num_gdn; ++g) {
+        state_->gdn_conv.resize(static_cast<std::size_t>(gdn_slots));
+        state_->gdn_rec.resize(static_cast<std::size_t>(gdn_slots));
+        for (int g = 0; g < gdn_slots; ++g) {
             state_->gdn_conv[static_cast<std::size_t>(g)] =
                 reinterpret_cast<float*>(state_->gdn_arena.at(c_off[static_cast<std::size_t>(g)]));
             state_->gdn_rec[static_cast<std::size_t>(g)] =
                 reinterpret_cast<float*>(state_->gdn_arena.at(r_off[static_cast<std::size_t>(g)]));
+        }
+    }
+
+    // Loop previous-pass stream buffers (core layers only). Gated on T>1 so the
+    // T==1 build allocates nothing here; prefill chunking bounds the row count.
+    if (loop_passes > 1) {
+        const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+        const std::size_t row_elems =
+            static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(model_.hidden);
+        const int prev_tokens = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
+        const std::size_t buf_b = static_cast<std::size_t>(prev_tokens) * row_elems * sizeof(float);
+        Bump b = Bump::measure();
+        std::vector<std::size_t> m_off(static_cast<std::size_t>(k_core_layers));
+        for (int l = 0; l < k_core_layers; ++l) {
+            m_off[static_cast<std::size_t>(l)] = model::bump_offset(b, buf_b, k_align_bytes);
+        }
+        state_->m_prev_arena.resize(b.used_bytes(k_align_bytes));
+        state_->m_prev.resize(static_cast<std::size_t>(k_core_layers));
+        for (int l = 0; l < k_core_layers; ++l) {
+            state_->m_prev[static_cast<std::size_t>(l)] =
+                reinterpret_cast<float*>(state_->m_prev_arena.at(m_off[static_cast<std::size_t>(l)]));
         }
     }
 
@@ -428,11 +467,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             static_cast<std::size_t>(k_max_decode_m) * conv_elems * sizeof(float);
         const std::size_t rec_b =
             static_cast<std::size_t>(k_rec_snap_slots) * rec_elems * sizeof(__half);
-        const int num_regions = 2 * state_->num_gdn + (state_->has_ple ? 1 : 0);
+        const int num_regions = 2 * gdn_slots + (state_->has_ple ? 1 : 0);
         Bump b = Bump::measure();
-        std::vector<std::size_t> cs_off(static_cast<std::size_t>(state_->num_gdn));
-        std::vector<std::size_t> rs_off(static_cast<std::size_t>(state_->num_gdn));
-        for (int g = 0; g < state_->num_gdn; ++g) {
+        std::vector<std::size_t> cs_off(static_cast<std::size_t>(gdn_slots));
+        std::vector<std::size_t> rs_off(static_cast<std::size_t>(gdn_slots));
+        for (int g = 0; g < gdn_slots; ++g) {
             cs_off[static_cast<std::size_t>(g)] = model::bump_offset(b, conv_b, k_align_bytes);
             rs_off[static_cast<std::size_t>(g)] = model::bump_offset(b, rec_b, k_align_bytes);
         }
@@ -444,9 +483,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t rb_off = model::bump_offset(b, static_cast<std::size_t>(num_regions) * sizeof(kernels_q4::RollbackRegion), k_align_bytes);
         const std::size_t pl = b.used_bytes(k_align_bytes);
         state_->snap_arena.resize(pl);
-        state_->gdn_conv_snap.resize(static_cast<std::size_t>(state_->num_gdn));
-        state_->gdn_rec_snap.resize(static_cast<std::size_t>(state_->num_gdn));
-        for (int g = 0; g < state_->num_gdn; ++g) {
+        state_->gdn_conv_snap.resize(static_cast<std::size_t>(gdn_slots));
+        state_->gdn_rec_snap.resize(static_cast<std::size_t>(gdn_slots));
+        for (int g = 0; g < gdn_slots; ++g) {
             state_->gdn_conv_snap[static_cast<std::size_t>(g)] =
                 reinterpret_cast<float*>(state_->snap_arena.at(cs_off[static_cast<std::size_t>(g)]));
             state_->gdn_rec_snap[static_cast<std::size_t>(g)] =
@@ -466,7 +505,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                 snap, dst, elems, cta_cursor, cta_cursor + ctas, is_f16});
             cta_cursor += ctas;
         };
-        for (int g = 0; g < state_->num_gdn; ++g) {
+        for (int g = 0; g < gdn_slots; ++g) {
             const auto gi = static_cast<std::size_t>(g);
             push_region(state_->gdn_conv_snap[gi], state_->gdn_conv[gi], conv_elems, false);
             push_region(state_->gdn_rec_snap[gi], state_->gdn_rec[gi], rec_elems, true);
@@ -930,10 +969,20 @@ void Qwen4Runtime::reset_state() {
                                    state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
 #endif
     }
+    if (state_->m_prev_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(state_->m_prev_arena.data(), 0,
+                                 state_->m_prev_arena.capacity_bytes(), stream_.get()));
+#else
+        CUDA_CHECK(cudaMemsetAsync(state_->m_prev_arena.data(), 0,
+                                   state_->m_prev_arena.capacity_bytes(), stream_.get()));
+#endif
+    }
     if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
         set_kv_mapped_tokens(state_->init_mapped_ctx);
     }
-    for (int f = 0; f < state_->num_full; ++f) {
+    const int qsa_slots = state_->num_full + (state_->loop_passes - 1) * k_core_qsa_count;
+    for (int f = 0; f < qsa_slots; ++f) {
         const std::size_t mapped_b = state_->qsa_pool_heaps[static_cast<std::size_t>(f)].mapped_bytes();
         if (mapped_b > 0 && state_->qsa_k_pool[f] != nullptr) {
 #ifdef SEPPIA_HIP_BACKEND

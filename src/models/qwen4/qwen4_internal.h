@@ -67,10 +67,61 @@ namespace cuda = hip;
 #include <variant>
 #include <vector>
 
+// Un-fused MoE MLP combine (Task 1). Declared here rather than in
+// qwen4_kernels.h so the kernel split stays scoped to the .hip translation unit.
+namespace seppia::models::qwen4::kernels_q4 {
+
+void materialize_mlp_out(const float* block_f32, const __nv_bfloat16* block_bf16,
+                         const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate_logit,
+                         const int32_t* slot_idx, int top_k, int experts,
+                         __nv_bfloat16* mlp_out, int tokens, int hidden, Stream stream);
+
+bool residual_inject_norm(__nv_bfloat16* hc_state, const __nv_bfloat16* mlp_out,
+                          const float* inject_w, const float* next_norm_w,
+                          __nv_bfloat16* hc_norm_out, int tokens, int hidden, int hc_count,
+                          float eps, Stream stream, int32_t* q8_qs = nullptr,
+                          float* q8_ds = nullptr);
+
+}  // namespace seppia::models::qwen4::kernels_q4
+
 namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
+
+// Loop "core" layer range [k_core_first, k_core_end). Mirrors loop_adapter.h's
+// kLoopCoreFirst/kLoopCoreCount but stays self-contained (no <string>/<vector>
+// pull-in). For loop pass >= 1 each core layer gets a private recurrent/QSA
+// state slot; base pass-0 slots stay at indices [0, num_gdn) / [0, num_full).
+inline constexpr int k_core_first = 12;
+inline constexpr int k_core_end = 28;
+inline constexpr int k_core_layers = k_core_end - k_core_first;                 // 16
+inline constexpr int k_core_qsa_count = k_core_layers / k_full_interval;        // 4
+inline constexpr int k_core_gdn_count = k_core_layers - k_core_qsa_count;       // 12
+// The layers/interval identity holds only for an interval-aligned core range
+// (Qwen4: 12 % 4 == 0, 28 % 4 == 0).
+static_assert(k_core_layers % k_full_interval == 0);
+static_assert(k_core_first % k_full_interval == 0 && k_core_end % k_full_interval == 0);
+
+// State slot for the GDN recurrent state at `layer` and loop `pass`. pass==0
+// returns the existing gdn_index(layer) unchanged (T==1 allocation/addressing
+// must be identical to the base build); pass>=1 maps a core layer onto one of
+// the extra slots reserved after the base num_gdn layers.
+constexpr int gdn_state_slot(int layer, int pass, int num_gdn,
+                             int interval = k_full_interval) noexcept {
+    const int idx = gdn_index(layer, interval);
+    if (pass <= 0) return idx;
+    return num_gdn + (pass - 1) * k_core_gdn_count + (idx - gdn_index(k_core_first, interval));
+}
+
+// QSA/KV state slot at `layer` and loop `pass`; same contract, keyed on
+// full_attn_index.
+constexpr int qsa_state_slot(int layer, int pass, int num_full,
+                             int interval = k_full_interval) noexcept {
+    const int idx = full_attn_index(layer, interval);
+    if (pass <= 0) return idx;
+    return num_full + (pass - 1) * k_core_qsa_count + (idx - full_attn_index(k_core_first, interval));
+}
 
 struct MoeCachePlane {
     cuda::Heap heap;
@@ -199,6 +250,9 @@ struct State {
     int max_qsa_blocks = 0;
     int num_full = 0;
     int num_gdn = 0;
+    // Loop pass count T. T==1 keeps the allocation and addressing byte-for-byte
+    // identical to the loop-disabled build; T>1 reserves (T-1) extra state slots.
+    int loop_passes = 1;
     bool has_ple = false;
     bool kv_grow_active = false;
 
@@ -222,6 +276,12 @@ struct State {
     cuda::Arena gdn_arena;
     std::vector<float*> gdn_conv;
     std::vector<float*> gdn_rec;
+
+    // Previous-pass stream state for the loop core layers [tokens, hc*hidden]
+    // fp32, indexed by layer-k_core_first. Allocated only when loop_passes > 1;
+    // prefill chunking bounds the row count so this stays at chunk*token size.
+    cuda::Arena m_prev_arena;
+    std::vector<float*> m_prev;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
@@ -445,7 +505,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
                                 int tokens) const noexcept;
 
-    void allocate_state(int ctx_tokens);
+    void allocate_state(int ctx_tokens, int loop_passes = 1);
     void allocate_scratch();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
@@ -465,10 +525,10 @@ class Qwen4Runtime final : public ModelRuntime {
                                          bool& x_q8_ready) const;
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, bool record_snapshots) const;
-    nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
+    nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int state_slot,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             bool is_prefill, bool record_snapshots) const;
-    nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
+    nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int state_slot,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
@@ -477,12 +537,14 @@ class Qwen4Runtime final : public ModelRuntime {
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
-                             bool& next_hc_q8_ready, bool is_prefill) const;
+                             bool& next_hc_q8_ready, bool is_prefill,
+                             nn::Tensor<__nv_bfloat16> mlp_out = {}) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
                    const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
-                   bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
+                   bool sparse_qsa, bool record_snapshots, uint16_t* taps_out,
+                   int pass = 0) const;
 
     struct WidePassOut {
         nn::Tensor<__nv_bfloat16> final_h{};

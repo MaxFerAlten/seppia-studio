@@ -632,6 +632,224 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
     return false;
 }
 
+// --- Un-fused MoE MLP combine (Task 1) -------------------------------------
+// hc_post_combine fused two steps into one pass: a = bf16(block + sigmoid(gate)·
+// shared) and then h = bf16(inj·a + h_old). combine_pair already rounds `a` to
+// bf16 before the inj·a fma, so hoisting that exact rounding into a materialized
+// bf16 tensor (store then reload) is bit-identical when nothing edits `a` in
+// between. The two kernels below reproduce the fused arithmetic verbatim.
+template <bool BlockIsF32, bool FromSlots>
+__global__ void __launch_bounds__(k_threads)
+materialize_mlp_vec8_kernel(const float4* __restrict__ block_f32,
+                            const Bf16x8* __restrict__ block_bf16,
+                            const Bf16x8* __restrict__ shared_out,
+                            const __nv_bfloat16* __restrict__ shared_gate_logit,
+                            const int32_t* __restrict__ slot_idx, int top_k, int experts,
+                            Bf16x8* __restrict__ mlp_out, int hidden) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_vec = hidden >> 3;
+    if (tid >= n_vec) return;
+    const std::size_t vec_off = static_cast<std::size_t>(t) * n_vec + tid;
+    const float sh_g = sigmoid_f32(seppia::kernels::bf16_bits_to_f32(
+        __ldg(reinterpret_cast<const uint16_t*>(shared_gate_logit) + t)));
+    const Bf16x8 s_val = shared_out[vec_off];
+
+    float4 b0;
+    float4 b1;
+    if constexpr (FromSlots) {
+        b0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        b1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int slot_base = t * top_k;
+        const std::size_t row_f4 = static_cast<std::size_t>(n_vec) * 2;
+        const std::size_t col_f4 = static_cast<std::size_t>(tid) * 2;
+        for (int k = 0; k < top_k; ++k) {
+            const int e = __ldg(slot_idx + slot_base + k);
+            if (static_cast<unsigned>(e) < static_cast<unsigned>(experts)) {
+                const std::size_t f4_off =
+                    static_cast<std::size_t>(slot_base + k) * row_f4 + col_f4;
+                const float4 s0 = __ldg(block_f32 + f4_off);
+                const float4 s1 = __ldg(block_f32 + f4_off + 1);
+                b0.x += s0.x; b0.y += s0.y; b0.z += s0.z; b0.w += s0.w;
+                b1.x += s1.x; b1.y += s1.y; b1.z += s1.z; b1.w += s1.w;
+            }
+        }
+    } else if constexpr (BlockIsF32) {
+        const std::size_t f4_off = vec_off * 2;
+        b0 = __ldg(block_f32 + f4_off);
+        b1 = __ldg(block_f32 + f4_off + 1);
+    } else {
+        const Bf16x8 b = block_bf16[vec_off];
+        b0 = make_float4(__low2float(b.p0), __high2float(b.p0), __low2float(b.p1),
+                         __high2float(b.p1));
+        b1 = make_float4(__low2float(b.p2), __high2float(b.p2), __low2float(b.p3),
+                         __high2float(b.p3));
+    }
+
+    Bf16x8 a;
+    a.p0 = floats2bf16x2_rn(fmaf(sh_g, __low2float(s_val.p0), b0.x),
+                            fmaf(sh_g, __high2float(s_val.p0), b0.y));
+    a.p1 = floats2bf16x2_rn(fmaf(sh_g, __low2float(s_val.p1), b0.z),
+                            fmaf(sh_g, __high2float(s_val.p1), b0.w));
+    a.p2 = floats2bf16x2_rn(fmaf(sh_g, __low2float(s_val.p2), b1.x),
+                            fmaf(sh_g, __high2float(s_val.p2), b1.y));
+    a.p3 = floats2bf16x2_rn(fmaf(sh_g, __low2float(s_val.p3), b1.z),
+                            fmaf(sh_g, __high2float(s_val.p3), b1.w));
+    mlp_out[vec_off] = a;
+}
+
+template <bool BlockIsF32, bool FromSlots>
+__global__ void __launch_bounds__(k_threads)
+materialize_mlp_scalar_kernel(const float* __restrict__ block_f32,
+                              const __nv_bfloat16* __restrict__ block_bf16,
+                              const __nv_bfloat16* __restrict__ shared_out,
+                              const __nv_bfloat16* __restrict__ shared_gate_logit,
+                              const int32_t* __restrict__ slot_idx, int top_k, int experts,
+                              __nv_bfloat16* __restrict__ mlp_out, int hidden) {
+    const int t = static_cast<int>(blockIdx.x);
+    const std::size_t row = static_cast<std::size_t>(t) * hidden;
+    const float sh_g = sigmoid_f32(__bfloat162float(shared_gate_logit[t]));
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += k_threads) {
+        float blk = 0.0f;
+        if constexpr (FromSlots) {
+            const int slot_base = t * top_k;
+            for (int k = 0; k < top_k; ++k) {
+                const int e = slot_idx[slot_base + k];
+                if (static_cast<unsigned>(e) < static_cast<unsigned>(experts)) {
+                    blk += block_f32[static_cast<std::size_t>(slot_base + k) * hidden + d];
+                }
+            }
+        } else {
+            blk = BlockIsF32 ? block_f32[row + d] : __bfloat162float(block_bf16[row + d]);
+        }
+        mlp_out[row + d] =
+            __float2bfloat16(fmaf(sh_g, __bfloat162float(shared_out[row + d]), blk));
+    }
+}
+
+template <bool WithNorm>
+__global__ void __launch_bounds__(k_threads)
+residual_inject_vec8_kernel(Bf16x8* __restrict__ hc_state, const Bf16x8* __restrict__ mlp_out,
+                            const float* __restrict__ inject_w,
+                            const float4* __restrict__ next_norm_w,
+                            Bf16x8* __restrict__ hc_norm_out, int hidden, int hc_count, float eps,
+                            int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int tc = static_cast<int>(blockIdx.x);
+    const int t = tc / hc_count;
+    const int c = tc - t * hc_count;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_vec = hidden >> 3;
+    const std::size_t hc_vec_off = static_cast<std::size_t>(tc) * n_vec + tid;
+    const std::size_t blk_vec_off = static_cast<std::size_t>(t) * n_vec + tid;
+
+    const float inj = __ldg(inject_w + tc);
+    float4 w0{}, w1{};
+    if constexpr (WithNorm) {
+        if (tid < n_vec) {
+            const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
+            w0 = __ldg(next_norm_w + w4_off);
+            w1 = __ldg(next_norm_w + w4_off + 1);
+        }
+    }
+
+    Bf16x8 h_new{};
+    float ss = 0.0f;
+    if (tid < n_vec) {
+        const Bf16x8 h_old = hc_state[hc_vec_off];
+        const Bf16x8 a = mlp_out[blk_vec_off];
+        h_new.p0 = floats2bf16x2_rn(fmaf(inj, __low2float(a.p0), __low2float(h_old.p0)),
+                                    fmaf(inj, __high2float(a.p0), __high2float(h_old.p0)));
+        h_new.p1 = floats2bf16x2_rn(fmaf(inj, __low2float(a.p1), __low2float(h_old.p1)),
+                                    fmaf(inj, __high2float(a.p1), __high2float(h_old.p1)));
+        h_new.p2 = floats2bf16x2_rn(fmaf(inj, __low2float(a.p2), __low2float(h_old.p2)),
+                                    fmaf(inj, __high2float(a.p2), __high2float(h_old.p2)));
+        h_new.p3 = floats2bf16x2_rn(fmaf(inj, __low2float(a.p3), __low2float(h_old.p3)),
+                                    fmaf(inj, __high2float(a.p3), __high2float(h_old.p3)));
+        hc_state[hc_vec_off] = h_new;
+        if constexpr (WithNorm) {
+            const float v0 = __low2float(h_new.p0);
+            const float v1 = __high2float(h_new.p0);
+            const float v2 = __low2float(h_new.p1);
+            const float v3 = __high2float(h_new.p1);
+            const float v4 = __low2float(h_new.p2);
+            const float v5 = __high2float(h_new.p2);
+            const float v6 = __low2float(h_new.p3);
+            const float v7 = __high2float(h_new.p3);
+            ss = fmaf(v0, v0, ss);
+            ss = fmaf(v1, v1, ss);
+            ss = fmaf(v2, v2, ss);
+            ss = fmaf(v3, v3, ss);
+            ss = fmaf(v4, v4, ss);
+            ss = fmaf(v5, v5, ss);
+            ss = fmaf(v6, v6, ss);
+            ss = fmaf(v7, v7, ss);
+        }
+    }
+
+    if constexpr (WithNorm) {
+        __shared__ float smem[k_threads >> 5];
+        const float inv_rms =
+            rsqrtf(block_reduce_sum_fast_256(ss, smem) / static_cast<float>(hidden) + eps);
+        if (tid < n_vec) {
+            Bf16x8 normed{};
+            normed.p0 = floats2bf16x2_rn(__low2float(h_new.p0) * inv_rms * w0.x,
+                                              __high2float(h_new.p0) * inv_rms * w0.y);
+            normed.p1 = floats2bf16x2_rn(__low2float(h_new.p1) * inv_rms * w0.z,
+                                              __high2float(h_new.p1) * inv_rms * w0.w);
+            normed.p2 = floats2bf16x2_rn(__low2float(h_new.p2) * inv_rms * w1.x,
+                                              __high2float(h_new.p2) * inv_rms * w1.y);
+            normed.p3 = floats2bf16x2_rn(__low2float(h_new.p3) * inv_rms * w1.z,
+                                              __high2float(h_new.p3) * inv_rms * w1.w);
+            hc_norm_out[hc_vec_off] = normed;
+            if (q8_qs != nullptr) {
+                const std::size_t blk =
+                    static_cast<std::size_t>(tc) * static_cast<std::size_t>(n_vec >> 2) +
+                    static_cast<std::size_t>(tid >> 2);
+                emit_q8_1_lane4(normed, q8_qs + blk * 8, q8_ds + blk, tid & 3);
+            }
+        }
+    }
+}
+
+template <bool WithNorm>
+__global__ void __launch_bounds__(k_threads)
+residual_inject_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
+                              const __nv_bfloat16* __restrict__ mlp_out,
+                              const float* __restrict__ inject_w,
+                              const float* __restrict__ next_norm_w,
+                              __nv_bfloat16* __restrict__ hc_norm_out, int hidden, int hc_count,
+                              float eps) {
+    const int tc = static_cast<int>(blockIdx.x);
+    const int t = tc / hc_count;
+    const int c = tc - t * hc_count;
+    const std::size_t hc_row = static_cast<std::size_t>(tc) * hidden;
+    const std::size_t blk_row = static_cast<std::size_t>(t) * hidden;
+    const float inj = inject_w[tc];
+
+    float ss = 0.0f;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += k_threads) {
+        const float a = __bfloat162float(mlp_out[blk_row + d]);
+        const float res = __bfloat162float(hc_state[hc_row + d]);
+        const __nv_bfloat16 h_new = __float2bfloat16(fmaf(inj, a, res));
+        hc_state[hc_row + d] = h_new;
+        if constexpr (WithNorm) {
+            const float v = __bfloat162float(h_new);
+            ss = fmaf(v, v, ss);
+        }
+    }
+
+    if constexpr (WithNorm) {
+        __shared__ float smem[k_threads >> 5];
+        const float inv_rms =
+            rsqrtf(block_reduce_sum(ss, smem) / static_cast<float>(hidden) + eps);
+        const std::size_t w_off = static_cast<std::size_t>(c) * hidden;
+        for (int d = static_cast<int>(threadIdx.x); d < hidden; d += k_threads) {
+            const float v = __bfloat162float(hc_state[hc_row + d]);
+            hc_norm_out[hc_row + d] = __float2bfloat16(v * inv_rms * next_norm_w[w_off + d]);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(k_threads)
 q_extract_rmsnorm_kernel(const __nv_bfloat16* __restrict__ qg, const float* __restrict__ q_norm_w,
                          __nv_bfloat16* __restrict__ q_out, int head_dim, float eps) {
@@ -1335,6 +1553,95 @@ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f
     return launch_hc_post_combine<false, true, false, true>(
         hc_state, moe_slots_f32, nullptr, shared_out, shared_gate_logit, inject_w, next_norm_w,
         hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, slot_idx, top_k, experts);
+}
+
+void materialize_mlp_out(const float* block_f32, const __nv_bfloat16* block_bf16,
+                         const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate_logit,
+                         const int32_t* slot_idx, int top_k, int experts,
+                         __nv_bfloat16* mlp_out, int tokens, int hidden, Stream stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(block_f32 != nullptr || block_bf16 != nullptr,
+                 "qwen4::materialize_mlp_out: missing block output");
+    SEPPIA_CHECK(shared_out != nullptr && shared_gate_logit != nullptr,
+                 "qwen4::materialize_mlp_out: missing shared output/gate");
+    SEPPIA_CHECK(mlp_out != nullptr, "qwen4::materialize_mlp_out: missing mlp_out");
+    const bool from_slots = (block_f32 != nullptr && slot_idx != nullptr);
+    const bool block_is_f32 = (block_f32 != nullptr);
+    const unsigned grid = static_cast<unsigned>(tokens);
+    const bool aligned =
+        is_aligned_16(mlp_out) &&
+        (!(block_is_f32 || from_slots) || is_aligned_16(block_f32)) &&
+        ((block_is_f32 || from_slots) || is_aligned_16(block_bf16)) &&
+        is_aligned_16(shared_out);
+    if (hidden > 0 && hidden <= 8 * k_threads && (hidden & 7) == 0 && aligned) {
+        if (from_slots) {
+            materialize_mlp_vec8_kernel<true, true><<<grid, k_threads, 0, stream>>>(
+                reinterpret_cast<const float4*>(block_f32), nullptr,
+                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, slot_idx, top_k,
+                experts, reinterpret_cast<Bf16x8*>(mlp_out), hidden);
+        } else if (block_is_f32) {
+            materialize_mlp_vec8_kernel<true, false><<<grid, k_threads, 0, stream>>>(
+                reinterpret_cast<const float4*>(block_f32), nullptr,
+                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, nullptr, 0, 0,
+                reinterpret_cast<Bf16x8*>(mlp_out), hidden);
+        } else {
+            materialize_mlp_vec8_kernel<false, false><<<grid, k_threads, 0, stream>>>(
+                nullptr, reinterpret_cast<const Bf16x8*>(block_bf16),
+                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, nullptr, 0, 0,
+                reinterpret_cast<Bf16x8*>(mlp_out), hidden);
+        }
+    } else if (from_slots) {
+        materialize_mlp_scalar_kernel<true, true><<<grid, k_threads, 0, stream>>>(
+            block_f32, nullptr, shared_out, shared_gate_logit, slot_idx, top_k, experts, mlp_out,
+            hidden);
+    } else if (block_is_f32) {
+        materialize_mlp_scalar_kernel<true, false><<<grid, k_threads, 0, stream>>>(
+            block_f32, nullptr, shared_out, shared_gate_logit, nullptr, 0, 0, mlp_out, hidden);
+    } else {
+        materialize_mlp_scalar_kernel<false, false><<<grid, k_threads, 0, stream>>>(
+            nullptr, block_bf16, shared_out, shared_gate_logit, nullptr, 0, 0, mlp_out, hidden);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+bool residual_inject_norm(__nv_bfloat16* hc_state, const __nv_bfloat16* mlp_out,
+                          const float* inject_w, const float* next_norm_w,
+                          __nv_bfloat16* hc_norm_out, int tokens, int hidden, int hc_count,
+                          float eps, Stream stream, int32_t* q8_qs, float* q8_ds) {
+    if (tokens <= 0) return false;
+    SEPPIA_CHECK(hc_state != nullptr && mlp_out != nullptr && inject_w != nullptr,
+                 "qwen4::residual_inject_norm: missing inputs");
+    const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
+    const unsigned grid = static_cast<unsigned>(tokens * hc_count);
+    const bool aligned = is_aligned_16(hc_state) && is_aligned_16(mlp_out) &&
+                         (!with_norm || (is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out)));
+    if (hidden > 0 && hidden <= 8 * k_threads && (hidden & 7) == 0 && aligned) {
+        const bool emit_q8 = with_norm && (q8_qs != nullptr) && (q8_ds != nullptr) &&
+                             ((hidden & 255) == 0);
+        if (with_norm) {
+            residual_inject_vec8_kernel<true><<<grid, k_threads, 0, stream>>>(
+                reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const Bf16x8*>(mlp_out),
+                inject_w, reinterpret_cast<const float4*>(next_norm_w),
+                reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps,
+                emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
+            HIP_CHECK(hipGetLastError());
+            return emit_q8;
+        }
+        residual_inject_vec8_kernel<false><<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const Bf16x8*>(mlp_out),
+            inject_w, nullptr, nullptr, hidden, hc_count, eps, nullptr, nullptr);
+        HIP_CHECK(hipGetLastError());
+        return false;
+    }
+    if (with_norm) {
+        residual_inject_scalar_kernel<true><<<grid, k_threads, 0, stream>>>(
+            hc_state, mlp_out, inject_w, next_norm_w, hc_norm_out, hidden, hc_count, eps);
+    } else {
+        residual_inject_scalar_kernel<false><<<grid, k_threads, 0, stream>>>(
+            hc_state, mlp_out, inject_w, nullptr, nullptr, hidden, hc_count, eps);
+    }
+    HIP_CHECK(hipGetLastError());
+    return false;
 }
 
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,

@@ -716,7 +716,7 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
 }
 
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWeights& lw,
-                                                      int gdn_idx,
+                                                      int state_slot,
                                                       nn::Tensor<const __nv_bfloat16> x,
                                                       bool x_q8_ready, bool is_prefill,
                                                       bool record_snapshots) const {
@@ -789,12 +789,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
     auto core_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
 
-    float* const conv_s = state_->gdn_conv[static_cast<std::size_t>(gdn_idx)];
-    float* const rec_s = state_->gdn_rec[static_cast<std::size_t>(gdn_idx)];
+    float* const conv_s = state_->gdn_conv[static_cast<std::size_t>(state_slot)];
+    float* const rec_s = state_->gdn_rec[static_cast<std::size_t>(state_slot)];
     float* const conv_snap =
-        record_snapshots ? state_->gdn_conv_snap[static_cast<std::size_t>(gdn_idx)] : nullptr;
+        record_snapshots ? state_->gdn_conv_snap[static_cast<std::size_t>(state_slot)] : nullptr;
     __half* const rec_snap =
-        record_snapshots ? state_->gdn_rec_snap[static_cast<std::size_t>(gdn_idx)] : nullptr;
+        record_snapshots ? state_->gdn_rec_snap[static_cast<std::size_t>(state_slot)] : nullptr;
     const int snap_tok = record_snapshots ? std::max(0, tokens - 1) : 0;
 
     if (!c.is_measuring()) {
@@ -880,7 +880,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
 }
 
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWeights& lw,
-                                                      int full_idx,
+                                                      int state_slot,
                                                       nn::Tensor<const __nv_bfloat16> x,
                                                       bool x_q8_ready, int pos0,
                                                       const int64_t* pos_dev,
@@ -1082,13 +1082,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.tokens = tokens;
         pk.pos0 = pos_dev ? 0 : pos0;
         pk.pos_dev = pos_dev;
-        pk.k_cache = state_->kv_k[full_idx];
-        pk.v_cache = state_->kv_v[full_idx];
-        pk.aux_cache = state_->kv_aux[full_idx];
-        pk.k_sink = state_->kv_k_sink[full_idx];
-        pk.v_sink = state_->kv_v_sink[full_idx];
-        pk.k_win = state_->kv_k_win[full_idx];
-        pk.v_win = state_->kv_v_win[full_idx];
+        pk.k_cache = state_->kv_k[state_slot];
+        pk.v_cache = state_->kv_v[state_slot];
+        pk.aux_cache = state_->kv_aux[state_slot];
+        pk.k_sink = state_->kv_k_sink[state_slot];
+        pk.v_sink = state_->kv_v_sink[state_slot];
+        pk.k_win = state_->kv_k_win[state_slot];
+        pk.v_win = state_->kv_v_win[state_slot];
         pk.shape = shape;
 
         kernels::attn::QsaIndexAppend app{};
@@ -1102,8 +1102,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         app.tokens = tokens;
         app.pos0 = pos_dev ? 0 : pos0;
         app.pos_dev = pos_dev;
-        app.k_raw_tail = state_->qsa_k_tail[full_idx];
-        app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
+        app.k_raw_tail = state_->qsa_k_tail[state_slot];
+        app.k_pool_fp8 = state_->qsa_k_pool[state_slot];
         kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
     }
 
@@ -1128,7 +1128,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             if (use_sparse) {
                 kernels::attn::QsaIndexSelect sel{};
                 sel.q_idx = q_idx.data;
-                sel.k_pool_fp8 = state_->qsa_k_pool[full_idx];
+                sel.k_pool_fp8 = state_->qsa_k_pool[state_slot];
                 sel.m = tokens;
                 sel.q_heads = idx_q_heads;
                 sel.head_dim = idx_hd;
@@ -1151,13 +1151,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             dec.gate_row_stride = gate_rs;
             dec.m = tokens;
             dec.format = state_->kv_fmt;
-            dec.k_cache = state_->kv_k[full_idx];
-            dec.v_cache = state_->kv_v[full_idx];
-            dec.aux_cache = state_->kv_aux[full_idx];
-            dec.k_sink = state_->kv_k_sink[full_idx];
-            dec.v_sink = state_->kv_v_sink[full_idx];
-            dec.k_win = state_->kv_k_win[full_idx];
-            dec.v_win = state_->kv_v_win[full_idx];
+            dec.k_cache = state_->kv_k[state_slot];
+            dec.v_cache = state_->kv_v[state_slot];
+            dec.aux_cache = state_->kv_aux[state_slot];
+            dec.k_sink = state_->kv_k_sink[state_slot];
+            dec.v_sink = state_->kv_v_sink[state_slot];
+            dec.k_win = state_->kv_k_win[state_slot];
+            dec.v_win = state_->kv_v_win[state_slot];
             dec.pos0 = pos_dev ? 0 : pos0;
             dec.pos_dev = pos_dev;
             dec.max_ctx_tokens = state_->max_ctx;
@@ -1205,7 +1205,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                     const int m_sub = std::min(sel_slice, tokens - off);
                     kernels::attn::QsaIndexSelect sel{};
                     sel.q_idx = q_idx.data + static_cast<std::size_t>(off) * idx_q_heads * idx_hd;
-                    sel.k_pool_fp8 = state_->qsa_k_pool[full_idx];
+                    sel.k_pool_fp8 = state_->qsa_k_pool[state_slot];
                     sel.m = m_sub;
                     sel.q_heads = idx_q_heads;
                     sel.head_dim = idx_hd;
@@ -1230,13 +1230,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             pre.gate_head_stride = gate_hs;
             pre.gate_row_stride = gate_rs;
             pre.format = state_->kv_fmt;
-            pre.k_cache = state_->kv_k[full_idx];
-            pre.v_cache = state_->kv_v[full_idx];
-            pre.aux_cache = state_->kv_aux[full_idx];
-            pre.k_sink = state_->kv_k_sink[full_idx];
-            pre.v_sink = state_->kv_v_sink[full_idx];
-            pre.k_win = state_->kv_k_win[full_idx];
-            pre.v_win = state_->kv_v_win[full_idx];
+            pre.k_cache = state_->kv_k[state_slot];
+            pre.v_cache = state_->kv_v[state_slot];
+            pre.aux_cache = state_->kv_aux[state_slot];
+            pre.k_sink = state_->kv_k_sink[state_slot];
+            pre.v_sink = state_->kv_v_sink[state_slot];
+            pre.k_win = state_->kv_k_win[state_slot];
+            pre.v_win = state_->kv_v_win[state_slot];
             pre.tokens = tokens;
             pre.pos0 = pos0;
             pre.kv_len = pos0 + tokens;
@@ -1259,7 +1259,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                        nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
                                        const float* next_norm_w,
                                        nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
-                                       bool& next_hc_q8_ready, bool is_prefill) const {
+                                       bool& next_hc_q8_ready, bool is_prefill,
+                                       nn::Tensor<__nv_bfloat16> mlp_out) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -1267,6 +1268,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     next_hc_q8_ready = false;
 
     auto tmp = c.scope();
+
+    // Materialized MLP output (block + shared) that the residual step consumes.
+    // A caller-provided buffer is written in place so a later loop phase can add
+    // its LoRA delta to it between materialize and residual inject (absent now).
+    const nn::Tensor<__nv_bfloat16> mlp = mlp_out.empty()
+                                             ? c.alloc<__nv_bfloat16>(tokens, hidden)
+                                             : mlp_out;
 
     const bool piggyback_gate =
         !is_prefill && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
@@ -1404,19 +1412,22 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
                 emit_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
+            // Un-fused: materialize a = bf16(block + sigmoid(gate)·shared) into
+            // `mlp` first, then residual-inject. Bit-identical to hc_post_combine
+            // (combine_pair already rounds `a` to bf16 before the inj·a fma).
             if (exl3_slots_f32 != nullptr) {
-                next_hc_q8_ready = kernels_q4::hc_post_combine_moe_slots(
-                    hc_state.data, exl3_slots_f32, exec_idx, shape.top_k, shape.experts,
-                    shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
-                    tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
-                    emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr);
+                kernels_q4::materialize_mlp_out(
+                    exl3_slots_f32, nullptr, shared_out.data, shared_gate.data, exec_idx,
+                    shape.top_k, shape.experts, mlp.data, tokens, hidden, c.stream);
             } else {
-                next_hc_q8_ready = kernels_q4::hc_post_combine(
-                    hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
-                    inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
-                    model_.rms_norm_eps, c.stream, emit_q8 ? q8.qs : nullptr,
-                    emit_q8 ? q8.ds : nullptr);
+                kernels_q4::materialize_mlp_out(
+                    moe_acc.data, nullptr, shared_out.data, shared_gate.data, nullptr, 0, 0,
+                    mlp.data, tokens, hidden, c.stream);
             }
+            next_hc_q8_ready = kernels_q4::residual_inject_norm(
+                hc_state.data, mlp.data, inject_w, next_norm_w, hc_norm_out.data, tokens, hidden,
+                hc_count, model_.rms_norm_eps, c.stream, emit_q8 ? q8.qs : nullptr,
+                emit_q8 ? q8.ds : nullptr);
         } else {
             run_shared();
         }
@@ -1431,9 +1442,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true);
 
     if (!c.is_measuring()) {
-        kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
-                                    shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
-                                    tokens, hidden, hc_count, model_.rms_norm_eps, c.stream);
+        kernels_q4::materialize_mlp_out(nullptr, moe_bf16.data, shared_out.data, shared_gate.data,
+                                        nullptr, 0, 0, mlp.data, tokens, hidden, c.stream);
+        (void)kernels_q4::residual_inject_norm(hc_state.data, mlp.data, inject_w, next_norm_w,
+                                               hc_norm_out.data, tokens, hidden, hc_count,
+                                               model_.rms_norm_eps, c.stream);
     }
 }
 
@@ -1442,7 +1455,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                              bool& hc_q8_valid, const float* next_norm_w, bool want_next_hc_q8,
                              int pos0, const int64_t* pos_dev, const int32_t* mrope_thw,
                              bool is_prefill, bool sparse_qsa, bool record_snapshots,
-                             uint16_t* taps_out) const {
+                             uint16_t* taps_out, int pass) const {
     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(layer_idx)];
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
@@ -1480,12 +1493,16 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj.data, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
                             x_q8_ready);
+        // pass==0 resolves to the existing gdn_index/full_attn_index unchanged;
+        // pass>=1 maps the loop core layer onto its private state slot.
         auto attn_out =
             lw.full_attn
-                ? run_qsa_layer(c, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
-                                pos_dev, mrope_thw, is_prefill, sparse_qsa)
-                : run_gdn_layer(c, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
-                                record_snapshots);
+                ? run_qsa_layer(c, lw,
+                                qsa_state_slot(layer_idx, pass, state_->num_full, full_iv), x,
+                                x_q8_ready, pos0, pos_dev, mrope_thw, is_prefill, sparse_qsa)
+                : run_gdn_layer(c, lw,
+                                gdn_state_slot(layer_idx, pass, state_->num_gdn, full_iv), x,
+                                x_q8_ready, is_prefill, record_snapshots);
         hc_q8_valid = false;
         if (!c.is_measuring()) {
             const bool emit_mlp_q8 = !is_prefill && hc_down_is_dp4a(lw.hc_mlp, tokens);
@@ -1507,10 +1524,13 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         bool x_q8_ready = false;
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
                             nullptr, 0, -1, x_q8_ready);
+        // Materialized MoE MLP output; the loop phase will add its LoRA delta here
+        // before the residual inject (no delta today).
+        auto mlp_out = c.alloc<__nv_bfloat16>(tokens, hidden);
         bool next_q8 = false;
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
-                            next_q8, is_prefill);
+                            next_q8, is_prefill, mlp_out);
         hc_norm_valid = (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }
