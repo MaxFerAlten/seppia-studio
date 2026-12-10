@@ -1,9 +1,18 @@
 #pragma once
 
+// Backend seam (P3.2c): seppia::Stream replaces cudaStream_t in the launcher
+// declarations below (type-identical on both backends); bf16 types come from
+// seppia/bf16.h under HIP (aliases __nv_* onto __hip_*) and from the native
+// CUDA headers otherwise.
+#include "seppia/types.h"
 #include "seppia/weights.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "seppia/bf16.h"
+#else
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -12,19 +21,19 @@
 namespace seppia::models::qwen4::kernels_q4 {
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
-                       int hc_count, cudaStream_t stream);
+                       int hc_count, Stream stream);
 
 bool grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
-                           int groups, int group_dim, float eps, cudaStream_t stream,
+                           int groups, int group_dim, float eps, Stream stream,
                            int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
 bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
-                            int hc_count, bool merged_inject, cudaStream_t stream,
+                            int hc_count, bool merged_inject, Stream stream,
                             int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
 bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
-                int tokens, int hidden, int hc_count, cudaStream_t stream,
+                int tokens, int hidden, int hc_count, Stream stream,
                 uint16_t* taps = nullptr, int num_taps = 0, int tap_slot = -1,
                 int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
@@ -32,7 +41,7 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                      const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
-                     int hc_count, float eps, cudaStream_t stream,
+                     int hc_count, float eps, Stream stream,
                      int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
 bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f32,
@@ -40,18 +49,18 @@ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f
                                const __nv_bfloat16* shared_out,
                                const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                                const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
-                               int hidden, int hc_count, float eps, cudaStream_t stream,
+                               int hidden, int hc_count, float eps, Stream stream,
                                int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,
-                       int tokens, int q_heads, int head_dim, float eps, cudaStream_t stream);
+                       int tokens, int q_heads, int head_dim, float eps, Stream stream);
 
 void split_cols_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
-                     int tokens, int cols_a, int cols_b, cudaStream_t stream);
+                     int tokens, int cols_a, int cols_b, Stream stream);
 
 void split_qkv_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_q, __nv_bfloat16* dst_k,
                     __nv_bfloat16* dst_v, int tokens, int cols_q, int cols_k, int cols_v,
-                    cudaStream_t stream);
+                    Stream stream);
 
 void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bfloat16* k_src,
                        int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
@@ -59,42 +68,42 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream);
+                       Stream stream);
 
 void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream);
+                       Stream stream);
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,
-                               float* beta_out, cudaStream_t stream, bool a_is_neg_exp = false);
+                               float* beta_out, Stream stream, bool a_is_neg_exp = false);
 
 void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
                       const float* row_scales, const float* col_scales, int rows, int cols,
-                      cudaStream_t stream);
+                      Stream stream);
 
 void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
                              const float* row_scales, const float* col_scales, int rows, int cols,
-                             cudaStream_t stream);
+                             Stream stream);
 
 void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_normed,
                     const __nv_bfloat16* value, __nv_bfloat16* gated_out, int tokens, int hc_count,
-                    int hidden, cudaStream_t stream);
+                    int hidden, Stream stream);
 
 void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
                                  const float* conv_w, const float* state_in, float* state_out,
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
-                                 int dilation, cudaStream_t stream,
+                                 int dilation, Stream stream,
                                  float* state_snapshots = nullptr, int commit_tokens = -1,
                                  int snap_tokens = -1);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
-                        __nv_bfloat16* dst, cudaStream_t stream);
+                        __nv_bfloat16* dst, Stream stream);
 
 void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloat16* dst,
-                     cudaStream_t stream);
+                     Stream stream);
 
 inline constexpr int k_rollback_cta_elems = 8192;
 
@@ -110,18 +119,18 @@ static_assert(std::is_trivially_copyable_v<RollbackRegion>);
 static_assert(!std::is_polymorphic_v<RollbackRegion>);
 
 void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream);
+                                int accepted_idx, Stream stream);
 
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
-                            float rope_theta, cudaStream_t stream);
+                            float rope_theta, Stream stream);
 
 void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm,
                         __nv_bfloat16* out, int tokens, int hidden, int hc_count,
-                        cudaStream_t stream);
+                        Stream stream);
 
 void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_proj,
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
-                            cudaStream_t stream);
+                            Stream stream);
 
 }  // namespace seppia::models::qwen4::kernels_q4

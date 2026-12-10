@@ -1,15 +1,34 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+// HIP backend (P3.2c seam): alias the cuda:: helper namespace onto seppia::hip
+// so the shared cuda::sync_download call sites below stay backend-neutral.
+// APIs verified identical between core/cuda and core/hip; runtime API *calls*
+// are #ifdef-gated per site instead.
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 #include "core/cuda/check.h"
+#endif
 #include "core/host/check.h"
 #include "core/host/math.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
 #include "models/common/model.h"
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -127,12 +146,21 @@ class LogitModifier {
                 ++num_biases_;
             }
             if (num_biases_ > 0) {
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemcpyAsync(buf_.bias_ids_dev, buf_.bias_ids_host,
+                                         static_cast<std::size_t>(num_biases_) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(buf_.bias_vals_dev, buf_.bias_vals_host,
+                                         static_cast<std::size_t>(num_biases_) * sizeof(float),
+                                         hipMemcpyHostToDevice, stream));
+#else
                 CUDA_CHECK(cudaMemcpyAsync(buf_.bias_ids_dev, buf_.bias_ids_host,
                                            static_cast<std::size_t>(num_biases_) * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(buf_.bias_vals_dev, buf_.bias_vals_host,
                                            static_cast<std::size_t>(num_biases_) * sizeof(float),
                                            cudaMemcpyHostToDevice, stream));
+#endif
             }
         }
 
@@ -140,9 +168,15 @@ class LogitModifier {
         SEPPIA_CHECK(buf_.counts_dev != nullptr && buf_.tokens_dev != nullptr &&
                          buf_.tokens_host != nullptr && buf_.vocab > 0,
                      "LogitModifier::begin: penalty count buffers not bound");
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(buf_.counts_dev, 0,
+                                 static_cast<std::size_t>(buf_.vocab) * sizeof(uint32_t),
+                                 stream));
+#else
         CUDA_CHECK(cudaMemsetAsync(buf_.counts_dev, 0,
                                    static_cast<std::size_t>(buf_.vocab) * sizeof(uint32_t),
                                    stream));
+#endif
         if (repeat_last_n_ > 0) {
             ring_.reserve(static_cast<std::size_t>(repeat_last_n_));
         }
@@ -153,9 +187,15 @@ class LogitModifier {
                     std::min<std::size_t>(prompt_ids.size() - off,
                                           static_cast<std::size_t>(k_penalty_chunk_tokens));
                 std::memcpy(buf_.tokens_host, prompt_ids.data() + off, chunk * sizeof(int32_t));
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
+                                         chunk * sizeof(int32_t), hipMemcpyHostToDevice,
+                                         stream));
+#else
                 CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
                                            chunk * sizeof(int32_t), cudaMemcpyHostToDevice,
                                            stream));
+#endif
                 kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev,
                                                    static_cast<int>(chunk), 1, buf_.vocab, stream);
                 off += chunk;
@@ -177,8 +217,13 @@ class LogitModifier {
                           : static_cast<std::size_t>(rows - 1) *
                                     static_cast<std::size_t>(logits_stride_elems) +
                                 static_cast<std::size_t>(buf_.vocab);
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(dst_logits_dev, logits_dev, copy_elems * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream));
+#else
             CUDA_CHECK(cudaMemcpyAsync(dst_logits_dev, logits_dev, copy_elems * sizeof(float),
                                        cudaMemcpyDeviceToDevice, stream));
+#endif
         }
         if (has_penalties_) {
             kernels::head::apply_penalties(dst_logits_dev, buf_.counts_dev, draft_tokens_dev, rows,
@@ -218,9 +263,15 @@ class LogitModifier {
         }
         const int total = n + evicted;
         tokens_host_pos_ += total;
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(buf_.tokens_dev, dst,
+                                 static_cast<std::size_t>(total) * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream));
+#else
         CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, dst,
                                    static_cast<std::size_t>(total) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
+#endif
         kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev, n, 1, buf_.vocab,
                                            stream);
         if (evicted > 0) {
@@ -305,6 +356,15 @@ inline const float* apply_single_bitmask(const BitmaskBuf& bm, const float* logi
     if (constraint == nullptr || !constraint->is_active()) return logits_dev;
     if (!constraint->fill_bitmask(bm.host_words, bm.words)) return logits_dev;
     if (logits_dev != dst_logits_dev) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(dst_logits_dev, logits_dev,
+                                 static_cast<std::size_t>(vocab) * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream));
+    }
+    HIP_CHECK(hipMemcpyAsync(bm.dev_words, bm.host_words,
+                             static_cast<std::size_t>(bm.words) * sizeof(uint32_t),
+                             hipMemcpyHostToDevice, stream));
+#else
         CUDA_CHECK(cudaMemcpyAsync(dst_logits_dev, logits_dev,
                                    static_cast<std::size_t>(vocab) * sizeof(float),
                                    cudaMemcpyDeviceToDevice, stream));
@@ -312,6 +372,7 @@ inline const float* apply_single_bitmask(const BitmaskBuf& bm, const float* logi
     CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words,
                                static_cast<std::size_t>(bm.words) * sizeof(uint32_t),
                                cudaMemcpyHostToDevice, stream));
+#endif
     kernels::head::apply_bitmask(dst_logits_dev, bm.dev_words, 1, vocab, logits_stride_elems,
                                  bm.stride_words, stream);
     return dst_logits_dev;
@@ -328,7 +389,11 @@ inline void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int voc
     const int rows = static_cast<int>(draft_tokens.size()) + 1;
     const std::size_t bytes = static_cast<std::size_t>(rows) *
                               static_cast<std::size_t>(bm.stride_words) * sizeof(uint32_t);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(bm.dev_words, bm.host_words, bytes, hipMemcpyHostToDevice, stream));
+#else
     CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words, bytes, cudaMemcpyHostToDevice, stream));
+#endif
     kernels::head::apply_bitmask(logits_dev, bm.dev_words, rows, vocab, logits_stride_elems,
                                  bm.stride_words, stream);
 }
@@ -340,20 +405,35 @@ inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
     if (prop.host_count >= 0) {
         const int k = std::min(prop.host_count, max_tokens);
         if (k > 0) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(host_tokens_pinned, prop.tokens_dev,
+                                     static_cast<std::size_t>(k) * sizeof(int32_t),
+                                     hipMemcpyDeviceToHost, stream));
+#else
             CUDA_CHECK(cudaMemcpyAsync(host_tokens_pinned, prop.tokens_dev,
                                        static_cast<std::size_t>(k) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream));
+#endif
             cuda::sync_download(stream);
         }
         return k;
     }
     if (prop.count_dev != nullptr) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(host_count_pinned, prop.count_dev, sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream));
+    }
+    HIP_CHECK(hipMemcpyAsync(host_tokens_pinned, prop.tokens_dev,
+                             static_cast<std::size_t>(max_tokens) * sizeof(int32_t),
+                             hipMemcpyDeviceToHost, stream));
+#else
         CUDA_CHECK(cudaMemcpyAsync(host_count_pinned, prop.count_dev, sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaMemcpyAsync(host_tokens_pinned, prop.tokens_dev,
                                static_cast<std::size_t>(max_tokens) * sizeof(int32_t),
                                cudaMemcpyDeviceToHost, stream));
+#endif
     cuda::sync_download(stream);
     const int dev_k = prop.count_dev != nullptr ? *host_count_pinned : max_tokens;
     return std::clamp(dev_k, 0, max_tokens);

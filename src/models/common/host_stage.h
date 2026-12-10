@@ -1,7 +1,19 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/heap.h"
+#include "core/hip/uploader.h"
+// core/hip headers carry hipStream_t, not the seppia::Stream seam alias.
+#include "seppia/types.h"
+// HIP backend (P3.2c seam): alias cuda:: core types onto their hip:: mirrors
+// (HostStage signatures below stay backend-neutral; APIs verified identical).
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 #include "core/cuda/heap.h"
 #include "core/cuda/uploader.h"
+#endif
 #include "core/host/checkpoint.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"

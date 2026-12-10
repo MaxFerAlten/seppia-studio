@@ -335,9 +335,10 @@ if(SEPPIA_ENABLE_HIP)
 
   # --- P3.2: HIP application layer (engine / model / CLI) ------------------
   # Mirrors the CUDA block below; added incrementally as each layer is ported so
-  # configure stays green at every step. P3.2a = engine glue only; the
-  # seppia_model_qwen4_hip link + the CLI executable land in P3.2c, tier_hip +
-  # dflash2 in P3.2d. SEPPIA_BUILD_CLI stays OFF until the seppia target links.
+  # configure stays green at every step. P3.2a = engine glue, P3.2b = nn, P3.2c =
+  # qwen4 model (stage 1: host seams; stage 2: qwen4_kernels hip port). The CLI
+  # executable + tier_hip + dflash2 land in P3.2d. SEPPIA_BUILD_CLI stays OFF
+  # until the seppia target links.
 
   # P3.2a: engine HIP glue (static library). Compiles against the host/gpu/core
   # HIP headers now; links seppia_model_qwen4_hip (P3.2c) + tier_hip (P3.2d)
@@ -369,6 +370,37 @@ if(SEPPIA_ENABLE_HIP)
     seppia_core_hip
   )
   target_compile_definitions(seppia_nn_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2c: qwen4 model HIP mirror. Same shared sources as the CUDA
+  # seppia_model_qwen4 (mtp/qwen4/qwen4_forward/qwen4_load/qwen4_spec/vision),
+  # minus the two CUDA kernel TUs: qwen4_kernels.cu (the real kernel port is
+  # P3.2c stage 2) and kernels/vision/vision.cu (vision.cpp is a fail-loud stub
+  # on HIP; the engine/model gates keep text-only paths off the vision tower).
+  # The seams inside the sources (seppia/bf16.h, seppia::Stream, kernels/X ->
+  # kernels/X_hip, the cuda::->hip:: namespace alias, #ifdef-gated runtime APIs)
+  # let these shared sources build on both backends; the CUDA path is untouched
+  # (#else branches). Link list mirrors the CUDA block: gdn + control kernels
+  # are listed explicitly because nn does not carry them (same as CUDA
+  # seppia_nn); models_common_host (registry/qcache/suffix/nvfp4_reorder/
+  # dflash2_host) stands in for the unported seppia_models_common GPU lib.
+  # Static-lib stage: kernels_q4::*/vision kernel symbols resolve with the
+  # stage-2 port; the final executable link lands with the CLI (P3.2d).
+  seppia_static_library(seppia_model_qwen4_hip
+    src/models/qwen4/mtp.cpp
+    src/models/qwen4/qwen4.cpp
+    src/models/qwen4/qwen4_forward.cpp
+    src/models/qwen4/qwen4_load.cpp
+    src/models/qwen4/qwen4_spec.cpp
+    src/models/qwen4/vision.cpp
+  )
+  seppia_link(seppia_model_qwen4_hip PUBLIC
+    seppia_model_qwen4_host
+    seppia_models_common_host
+    seppia_nn_hip
+    seppia_kernels_gdn_hip
+    seppia_kernels_control_hip
+  )
+  target_compile_definitions(seppia_model_qwen4_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 endif()
 
 if(SEPPIA_ENABLE_CUDA)

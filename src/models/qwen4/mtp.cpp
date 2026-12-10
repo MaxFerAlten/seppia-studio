@@ -1,25 +1,40 @@
 #include "models/qwen4/mtp.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+#else
 #include "core/cuda/check.h"
+#endif
 #include "core/host/check.h"
 #include "core/host/bump.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "models/common/weight_helpers.h"
 #include "core/host/os.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#include "kernels/norm_hip/norm.h"
+#include "kernels/rope_hip/rope.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
+#endif
 #include "models/common/dflash2.h"
 #include "models/qwen4/qwen4_kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 
 namespace seppia::models::qwen4 {
 namespace {
@@ -32,6 +47,17 @@ constexpr int k_mtp_suffix_t1_min_len = 8;
 constexpr float k_mtp_d1_t1_min_conf = 0.45f;
 constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
 constexpr std::size_t k_host_conf_off = 2048;
+
+#ifdef SEPPIA_HIP_BACKEND
+// MTP speculative decoding needs the dflash2 top-k staging kernels, which are
+// CUDA-only for now (full dflash2 port = P3.2d). make_mtp_drafter() gates the
+// whole path under HIP; these throws are the fail-loud backstop for any code
+// path that would reach a dflash2 call site.
+[[noreturn]] inline void mtp_dflash2_gate() {
+    throw std::runtime_error("MTP/speculative decode not supported on the HIP backend yet; "
+                             "dflash2 kernels pending");
+}
+#endif
 
 bool is_strong_suffix(const draft::SuffixMatch& m, bool stochastic) noexcept {
     return stochastic ? (m.count >= 2 && m.match_len >= k_mtp_suffix_t1_min_len) : m.is_strong();
@@ -147,7 +173,7 @@ draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexc
 }
 
 template <class Cache, class Key, class Fn>
-void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body) {
+void replay_or_emit(Cache& cache, const Key& key, Stream s, Fn&& emit_body) {
     const auto replay = model::capture_or_replay(cache, key, s, emit_body);
     if (replay.status == model::GraphReplay::fallback) emit_body();
 }
@@ -340,8 +366,13 @@ void MtpDrafter::stage_single_host_embed(int32_t token, Stream stream) {
     SEPPIA_CHECK(safe >= 0 && safe < rt_.model_.vocab_size, "qwen4::mtp: token id out of range");
     const std::size_t rb = static_cast<std::size_t>(rt_.model_.hidden) * sizeof(uint16_t);
     const auto* base = static_cast<const std::byte*>(rt_.weights_->embed.data);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(dev_embed_stage_, base + static_cast<std::size_t>(safe) * rb, rb,
+                             hipMemcpyHostToDevice, static_cast<Stream>(stream)));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dev_embed_stage_, base + static_cast<std::size_t>(safe) * rb, rb,
-                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+                               cudaMemcpyHostToDevice, static_cast<Stream>(stream)));
+#endif
 }
 
 void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t> kv_tokens,
@@ -367,8 +398,13 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
         host_step_stage_->step_pos[j * 2 + 1] = static_cast<int64_t>(chain_cell0 + j) + rope_delta;
     }
 
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(dev_step_stage_, host_step_stage_, sizeof(MtpStepStage),
+                             hipMemcpyHostToDevice, static_cast<Stream>(stream)));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dev_step_stage_, host_step_stage_, sizeof(MtpStepStage),
-                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+                               cudaMemcpyHostToDevice, static_cast<Stream>(stream)));
+#endif
 }
 
 void MtpDrafter::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
@@ -551,8 +587,13 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
                 dev_sparse_ids_ + off, dev_sparse_probs_ + off, c.stream,
                 conf_vals_dev(dev_step_stage_));
         } else if (top_k > 1) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(out_tok, cand_ids, sizeof(int32_t), hipMemcpyDeviceToDevice,
+                                     c.stream));
+#else
             CUDA_CHECK(cudaMemcpyAsync(out_tok, cand_ids, sizeof(int32_t), cudaMemcpyDeviceToDevice,
                                        c.stream));
+#endif
         }
     };
 
@@ -565,13 +606,19 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
             kernels::dense::gemv_topk(final_h.data, 1, hidden, hw, valid_v, top_k, stage_vals.data,
                                       stage_ids.data, rt_.cfg_.facts,
                                       rt_.cfg_.profile.precision.paths, c.stream);
+#ifdef SEPPIA_HIP_BACKEND
+            (void)out_val;
+            mtp_dflash2_gate();
+#else
             dflash2::kernels::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
                                          0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
                                          c.stream, hw.row_map);
+#endif
             emit_commit();
         }
         return;
     }
+#ifndef SEPPIA_HIP_BACKEND
     if (dflash2::kernels::supports_q6k_lm_head_topk(hw, 1, top_k)) {
         const int n_blocks = dflash2::q6k_topk_blocks(valid_v);
         const int n_q8_blocks = hidden >> 5;
@@ -591,6 +638,7 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
         }
         return;
     }
+#endif
 
     weights::Dense pruned_w = hw;
     if (pruned_w.row_map == nullptr) pruned_w.rows = valid_v;
@@ -605,9 +653,15 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
         auto stage_vals = c.alloc<float>(1, dflash2::k_topk_chunks * top_k);
         auto stage_ids = c.alloc<int32_t>(1, dflash2::k_topk_chunks * top_k);
         if (!c.is_measuring()) {
+#ifdef SEPPIA_HIP_BACKEND
+            (void)stage_vals;
+            (void)stage_ids;
+            mtp_dflash2_gate();
+#else
             dflash2::kernels::topk_candidates(step_logits.data, 1, pruned_w.rows, stride, top_k,
                                               1.0f, 0.0f, stage_vals.data, stage_ids.data, cand_ids,
                                               cand_vals, c.stream, pruned_w.row_map);
+#endif
             emit_commit();
         }
         return;
@@ -799,7 +853,7 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const int rope_delta = static_cast<int>(rt_.state_->rope_pos_delta);
-    auto s = static_cast<cudaStream_t>(stream);
+    auto s = static_cast<Stream>(stream);
 
     int done = 0;
     while (done < total) {
@@ -810,9 +864,15 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
         }
         const int32_t* tok_dev = nullptr;
         if (!rt_.weights_->embed_on_host) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(dev_tok_in_, host_tok_stage_,
+                                     static_cast<std::size_t>(n) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, s));
+#else
             CUDA_CHECK(cudaMemcpyAsync(dev_tok_in_, host_tok_stage_,
                                        static_cast<std::size_t>(n) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
+#endif
             tok_dev = dev_tok_in_;
         }
         const std::span<const int32_t> stage_span(host_tok_stage_, static_cast<std::size_t>(n));
@@ -835,7 +895,7 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-    auto s = static_cast<cudaStream_t>(stream);
+    auto s = static_cast<Stream>(stream);
 
     if (start_token_pos > 0 && pending_hc_pos_ == start_token_pos - 1 &&
         start_token_pos - 1 < max_ctx_tokens_) {
@@ -850,10 +910,17 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
     }
 
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(
+        dev_pending_hc_,
+        hc_rows + static_cast<std::size_t>(n - 1) * static_cast<std::size_t>(hc_dim), row_bytes,
+        hipMemcpyDeviceToDevice, s));
+#else
     CUDA_CHECK(cudaMemcpyAsync(
         dev_pending_hc_,
         hc_rows + static_cast<std::size_t>(n - 1) * static_cast<std::size_t>(hc_dim), row_bytes,
         cudaMemcpyDeviceToDevice, s));
+#endif
     pending_hc_pos_ = start_token_pos + n - 1;
 }
 
@@ -864,7 +931,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
     const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
     if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
 
-    auto s = static_cast<cudaStream_t>(stream);
+    auto s = static_cast<Stream>(stream);
     const bool stochastic = temperature > 0.0f;
     const int draft_vocab = active_draft_vocab();
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
@@ -889,9 +956,15 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
             emit_draft_step(c, j, tok_ptr, nullptr, hc_in, pos_ptr, draft_vocab, stochastic);
             ++produced;
             if (tau > 0.0f && j + 1 < steps) {
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemcpyAsync(h_conf, d_conf,
+                                         static_cast<std::size_t>(k_conf_top_k) * sizeof(float),
+                                         hipMemcpyDeviceToHost, s));
+#else
                 CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf,
                                            static_cast<std::size_t>(k_conf_top_k) * sizeof(float),
                                            cudaMemcpyDeviceToHost, s));
+#endif
                 cuda::sync_download(s);
                 cum_prob *= stochastic ? h_conf[0] : topk_peak_prob(h_conf, k_conf_top_k);
                 if (cum_prob < tau) break;
@@ -909,12 +982,23 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
                             stochastic);
             ++produced;
             if (j + 1 < steps) {
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j, sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, s));
+#else
                 CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j, sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
+#endif
                 if (tau > 0.0f) {
+#ifdef SEPPIA_HIP_BACKEND
+                    HIP_CHECK(hipMemcpyAsync(
+                        h_conf, d_conf, static_cast<std::size_t>(k_conf_top_k) * sizeof(float),
+                        hipMemcpyDeviceToHost, s));
+#else
                     CUDA_CHECK(cudaMemcpyAsync(
                         h_conf, d_conf, static_cast<std::size_t>(k_conf_top_k) * sizeof(float),
                         cudaMemcpyDeviceToHost, s));
+#endif
                 }
                 cuda::sync_download(s);
                 if (tau > 0.0f) {
@@ -947,7 +1031,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
         if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
         const int draft_vocab = active_draft_vocab();
-        auto s = static_cast<cudaStream_t>(stream);
+        auto s = static_cast<Stream>(stream);
         stage_step_inputs(anchor_token, {}, 0, cell0, steps, temperature, seed, stream);
         const bool adaptive = (steps > 1 && tau_ > 0.0f);
         const int init_steps = adaptive ? 1 : steps;
@@ -996,7 +1080,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
             return make_greedy_proposal(dev_draft_tokens_, 0);
         }
         const int draft_vocab = active_draft_vocab();
-        auto s = static_cast<cudaStream_t>(stream);
+        auto s = static_cast<Stream>(stream);
         stage_step_inputs(verified_tokens[static_cast<std::size_t>(accepted)],
                           verified_tokens.subspan(0, static_cast<std::size_t>(accepted)), cell0,
                           chain_cell0, steps, temperature, seed, stream);
@@ -1030,7 +1114,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
 
 int MtpDrafter::run_adaptive_tail(int steps, int draft_vocab, bool stochastic, float initial_conf,
                                   bool have_initial_conf, Stream stream) {
-    auto s = static_cast<cudaStream_t>(stream);
+    auto s = static_cast<Stream>(stream);
     float* const h_conf = conf_vals_host(host_tok_stage_);
     const float* const d_conf = conf_vals_dev(dev_step_stage_);
     const nn::Tensor<const __nv_bfloat16> cur_hc{dev_hc_cur_, 1, hc_dim()};
@@ -1042,7 +1126,11 @@ int MtpDrafter::run_adaptive_tail(int steps, int draft_vocab, bool stochastic, f
         if (j == 1 && have_initial_conf) {
             cum_prob *= initial_conf;
         } else {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(h_conf, d_conf, conf_bytes, hipMemcpyDeviceToHost, s));
+#else
             CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf, conf_bytes, cudaMemcpyDeviceToHost, s));
+#endif
             cuda::sync_download(s);
             cum_prob *= stochastic ? h_conf[0] : topk_peak_prob(h_conf, k_conf_top_k);
         }
@@ -1067,7 +1155,7 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     const int draft_vocab = active_draft_vocab();
     const int hd = hc_dim();
     const bool stochastic = temperature > 0.0f;
-    auto s = static_cast<cudaStream_t>(stream);
+    auto s = static_cast<Stream>(stream);
 
     const bool split_kv = accepted > k_max_decode_m || rt_.weights_->embed_on_host;
     if (split_kv && accepted > 0) {
@@ -1098,15 +1186,25 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
                         draft_vocab, stochastic);
     }
 
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(host_step_tok_, dev_draft_tokens_, sizeof(int32_t),
+                             hipMemcpyDeviceToHost, s));
+#else
     CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_, sizeof(int32_t),
                                cudaMemcpyDeviceToHost, s));
+#endif
     float* const h_conf = conf_vals_host(host_tok_stage_);
     const bool want_conf = (out_conf != nullptr) && (stochastic || (tau_ > 0.0f && max_steps_ > 1));
     if (want_conf) {
         const std::size_t conf_bytes =
             stochastic ? sizeof(float) : (static_cast<std::size_t>(k_conf_top_k) * sizeof(float));
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(h_conf, conf_vals_dev(dev_step_stage_), conf_bytes,
+                                 hipMemcpyDeviceToHost, s));
+#else
         CUDA_CHECK(cudaMemcpyAsync(h_conf, conf_vals_dev(dev_step_stage_), conf_bytes,
                                    cudaMemcpyDeviceToHost, s));
+#endif
     }
     cuda::sync_download(s);
     if (out_conf != nullptr) {
@@ -1164,7 +1262,7 @@ draft::Proposal MtpDrafter::continue_after_d1(int cell0, bool stochastic, float 
         const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * rt_.model_.hidden;
         const nn::Tensor<const __nv_bfloat16> cur_hc{dev_hc_cur_, 1, hc_dim};
-        auto s = static_cast<cudaStream_t>(stream);
+        auto s = static_cast<Stream>(stream);
         if (!rt_.weights_->embed_on_host && graphs_enabled_) {
             if (tau_ > 0.0f) {
                 produced = run_adaptive_tail(steps, draft_vocab, stochastic, initial_conf, true,
@@ -1202,11 +1300,21 @@ draft::Proposal MtpDrafter::continue_after_d1(int cell0, bool stochastic, float 
                                 stochastic);
                 ++produced;
                 if (j + 1 < steps) {
+#ifdef SEPPIA_HIP_BACKEND
+                    HIP_CHECK(hipMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j,
+                                             sizeof(int32_t), hipMemcpyDeviceToHost, s));
+#else
                     CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j,
                                                sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+#endif
                     if (tau_ > 0.0f) {
+#ifdef SEPPIA_HIP_BACKEND
+                        HIP_CHECK(
+                            hipMemcpyAsync(h_conf, d_conf, conf_bytes, hipMemcpyDeviceToHost, s));
+#else
                         CUDA_CHECK(
                             cudaMemcpyAsync(h_conf, d_conf, conf_bytes, cudaMemcpyDeviceToHost, s));
+#endif
                     }
                     cuda::sync_download(s);
                     if (tau_ > 0.0f) {
@@ -1236,10 +1344,17 @@ void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens, const in
     }
 
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(
+        dev_pending_hc_,
+        hc_rows + static_cast<std::size_t>(keep_acc) * static_cast<std::size_t>(hc_dim), row_bytes,
+        hipMemcpyDeviceToDevice, static_cast<Stream>(stream)));
+#else
     CUDA_CHECK(cudaMemcpyAsync(
         dev_pending_hc_,
         hc_rows + static_cast<std::size_t>(keep_acc) * static_cast<std::size_t>(hc_dim), row_bytes,
-        cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
+        cudaMemcpyDeviceToDevice, static_cast<Stream>(stream)));
+#endif
     pending_hc_pos_ = cell0 + keep_acc;
 }
 
@@ -1262,7 +1377,7 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
         (hc_rows == rt_.state_->dev_hc_mid || hc_rows == dev_pending_hc_)) {
         const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * rt_.model_.hidden;
-        auto s = static_cast<cudaStream_t>(stream);
+        auto s = static_cast<Stream>(stream);
         stage_step_inputs(0, clipped, cell0, 0, 0, 0.0f, 0ULL, stream);
         const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, hc_rows, false};
         replay_or_emit(draft_graphs_, key, s, [&] {
@@ -1279,9 +1394,15 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
     const int n = std::min(static_cast<int>(tokens.size()), draft::k_suffix_max_tokens);
     if (n > 0) {
         std::memcpy(host_override_stage_, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(dev_override_tokens_, host_override_stage_,
+                                 static_cast<std::size_t>(n) * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, static_cast<Stream>(stream)));
+#else
         CUDA_CHECK(cudaMemcpyAsync(dev_override_tokens_, host_override_stage_,
                                    static_cast<std::size_t>(n) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+                                   cudaMemcpyHostToDevice, static_cast<Stream>(stream)));
+#endif
     }
     return make_greedy_proposal(dev_override_tokens_, n);
 }
@@ -1293,12 +1414,18 @@ draft::Proposal MtpDrafter::append_suffix_slots(int existing_count,
     const int add = std::min(static_cast<int>(suffix_tokens.size()), k_max_mtp_steps - start);
     if (add <= 0) return make_proposal(start, stochastic, active_draft_vocab());
 
-    auto s = static_cast<cudaStream_t>(stream);
+    auto s = static_cast<Stream>(stream);
     std::memcpy(host_override_stage_, suffix_tokens.data(),
                 static_cast<std::size_t>(add) * sizeof(int32_t));
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(dev_draft_tokens_ + start, host_override_stage_,
+                             static_cast<std::size_t>(add) * sizeof(int32_t),
+                             hipMemcpyHostToDevice, s));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dev_draft_tokens_ + start, host_override_stage_,
                                static_cast<std::size_t>(add) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, s));
+#endif
     if (stochastic) {
         const std::size_t elems = static_cast<std::size_t>(add) * k_mtp_sparse_k;
         for (int i = 0; i < add; ++i) {
@@ -1311,10 +1438,17 @@ draft::Proposal MtpDrafter::append_suffix_slots(int existing_count,
             }
         }
         const std::size_t off = static_cast<std::size_t>(start) * k_mtp_sparse_k;
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(dev_sparse_ids_ + off, host_sparse_ids_stage_,
+                                 elems * sizeof(int32_t), hipMemcpyHostToDevice, s));
+        HIP_CHECK(hipMemcpyAsync(dev_sparse_probs_ + off, host_sparse_probs_stage_,
+                                 elems * sizeof(float), hipMemcpyHostToDevice, s));
+#else
         CUDA_CHECK(cudaMemcpyAsync(dev_sparse_ids_ + off, host_sparse_ids_stage_,
                                    elems * sizeof(int32_t), cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaMemcpyAsync(dev_sparse_probs_ + off, host_sparse_probs_stage_,
                                    elems * sizeof(float), cudaMemcpyHostToDevice, s));
+#endif
     }
     return make_proposal(start + add, stochastic, active_draft_vocab());
 }
@@ -1328,8 +1462,13 @@ void MtpDrafter::save_checkpoint(Stream stream) {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(dev_ckpt_hc_, dev_pending_hc_, row_bytes, hipMemcpyDeviceToDevice,
+                             static_cast<Stream>(stream)));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dev_ckpt_hc_, dev_pending_hc_, row_bytes, cudaMemcpyDeviceToDevice,
-                               static_cast<cudaStream_t>(stream)));
+                               static_cast<Stream>(stream)));
+#endif
     ckpt_hc_pos_ = pending_hc_pos_;
     ckpt_ctx_meta_ = {ckpt_hc_pos_};
     has_checkpoint_ = true;
@@ -1340,8 +1479,13 @@ void MtpDrafter::restore_checkpoint(Stream stream) {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(dev_pending_hc_, dev_ckpt_hc_, row_bytes, hipMemcpyDeviceToDevice,
+                             static_cast<Stream>(stream)));
+#else
     CUDA_CHECK(cudaMemcpyAsync(dev_pending_hc_, dev_ckpt_hc_, row_bytes, cudaMemcpyDeviceToDevice,
-                               static_cast<cudaStream_t>(stream)));
+                               static_cast<Stream>(stream)));
+#endif
     pending_hc_pos_ = ckpt_hc_pos_;
 }
 
@@ -1470,11 +1614,22 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens) {
+#ifdef SEPPIA_HIP_BACKEND
+    // HIP backend (P3.2c): MTP/speculative decode needs the dflash2 top-k
+    // kernels (CUDA-only; full port = P3.2d). Fail loud at request time with
+    // an actionable message instead of constructing a half-working drafter.
+    (void)rt;
+    (void)kind;
+    (void)settings;
+    (void)max_ctx_tokens;
+    mtp_dflash2_gate();
+#else
     if (kind == draft::Kind::hybrid ||
         (kind == draft::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
         return std::make_unique<HybridMtpDrafter>(rt, settings, max_ctx_tokens, kind);
     }
     return std::make_unique<MtpDrafter>(rt, settings, max_ctx_tokens);
+#endif
 }
 
 void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens) {

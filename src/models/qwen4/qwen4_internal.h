@@ -1,5 +1,24 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/arena.h"
+#include "core/hip/heap.h"
+#include "core/hip/memory.h"
+#include "core/hip/stream.h"
+// HIP backend (P3.2c seam): alias cuda:: core types onto their hip:: mirrors
+// (RuntimeState/MoeCachePlane members below stay backend-neutral; the core/hip
+// APIs are verified identical to core/cuda). Runtime API *calls* in the model
+// sources are #ifdef-gated per site instead.
+namespace seppia {
+namespace cuda = hip;
+}
+#include "kernels/attn_hip/gqa_qsa.h"
+#include "kernels/dense_hip/dense.h"
+#include "kernels/gdn_hip/gdn.h"
+#include "kernels/head_hip/head.h"
+#include "kernels/moe_hip/cache.h"
+#include "kernels/moe_hip/moe.h"
+#else
 #include "core/cuda/arena.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
@@ -10,6 +29,7 @@
 #include "kernels/head/head.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#endif
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
@@ -27,8 +47,12 @@
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "seppia/bf16.h"
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#endif
 
 #include <array>
 #include <condition_variable>
@@ -486,7 +510,7 @@ class Qwen4Runtime final : public ModelRuntime {
     const uint16_t* replay_wide_accepted(std::span<const int32_t> tokens, int round_pos,
                                          bool need_dflash_taps, const uint16_t* decode_taps_dev);
     void rollback_recurrent_to(int accepted_idx);
-    void seal_step_all_layers(int m, cudaStream_t stream) const;
+    void seal_step_all_layers(int m, Stream stream) const;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};

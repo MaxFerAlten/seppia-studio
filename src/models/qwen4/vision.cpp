@@ -1,6 +1,8 @@
 #include "models/qwen4/vision.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include "core/cuda/check.h"
+#endif
 #include "core/host/bump.h"
 #include "core/host/check.h"
 #include "core/host/checkpoint.h"
@@ -10,7 +12,9 @@
 #include "core/host/parse.h"
 #include "nn/ctx.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -299,6 +303,19 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts
           allow_resident, stream)) {}
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
+#ifdef SEPPIA_HIP_BACKEND
+    // HIP backend (P3.2c): the vision tower kernels (kernels/vision/vision.cu)
+    // are not ported yet; fail loud here instead of running a half-built path.
+    // Text-only inference never reaches this: the engine refuses image prompts
+    // earlier, and vision_ stays null without vision weights (model gate in
+    // qwen4_forward.cpp).
+    (void)rgb;
+    (void)height_px;
+    (void)width_px;
+    throw std::runtime_error(
+        "qwen4::VisionEncoder::encode: vision tower is not supported on the HIP "
+        "backend yet (vision kernels pending port)");
+#else
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
                  "qwen4::VisionEncoder::encode: invalid image");
     const auto t0 = std::chrono::steady_clock::now();
@@ -485,6 +502,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     last_encode_ms_ =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;
+#endif
 }
 
 }

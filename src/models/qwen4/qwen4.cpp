@@ -2,7 +2,11 @@
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+#else
 #include "core/cuda/check.h"
+#endif
 #include "core/host/check.h"
 #include "core/host/log.h"
 #include "core/host/bump.h"
@@ -13,7 +17,11 @@
 #include "models/qwen4/qwen4_kernels.h"
 #include "nn/moe.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -59,8 +67,13 @@ void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, std::
     const std::size_t prev = heap.mapped_bytes();
     heap.grow(target_bytes, chunk_bytes);
     if (heap.mapped_bytes() > prev) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
+                                 heap.mapped_bytes() - prev, stream));
+#else
         CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
                                    heap.mapped_bytes() - prev, stream));
+#endif
     }
 }
 
@@ -74,7 +87,11 @@ void report_cache(const Weights& w) noexcept {
     for (const LayerWeights& lw : w.layers) {
         if (!lw.moe.cache.is_backed()) continue;
         kernels::moe::cache::Stats s{};
+#ifdef SEPPIA_HIP_BACKEND
+        if (hipMemcpy(&s, lw.moe.cache.stats, sizeof(s), hipMemcpyDeviceToHost) != hipSuccess) {
+#else
         if (cudaMemcpy(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost) != cudaSuccess) {
+#endif
             return;
         }
         sum.hits += s.hits;
@@ -464,10 +481,17 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->rollback_regions_count = static_cast<int>(regions.size());
         state_->rollback_total_ctas = static_cast<int>(cta_cursor);
         if (!regions.empty()) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(
+                state_->dev_rollback_regions, regions.data(),
+                regions.size() * sizeof(kernels_q4::RollbackRegion), hipMemcpyHostToDevice,
+                stream_.get()));
+#else
             CUDA_CHECK(cudaMemcpyAsync(
                 state_->dev_rollback_regions, regions.data(),
                 regions.size() * sizeof(kernels_q4::RollbackRegion), cudaMemcpyHostToDevice,
                 stream_.get()));
+#endif
             cuda::sync_setup(stream_.get());
         }
     }
@@ -772,7 +796,11 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
         weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+#else
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+#endif
         while (free_bytes < need_bytes + k_kv_grow_headroom_bytes &&
                weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
             const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - free_bytes;
@@ -781,7 +809,11 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
                                             weights_->moe_cache_live_slots - drop);
             if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+#else
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+#endif
         }
     }
     const KvLayoutBytes step =
@@ -827,7 +859,11 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     }
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+#else
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+#endif
     const std::size_t avail =
         free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
     int next_slots = weights_->moe_cache_max_slots;
@@ -868,16 +904,31 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 
 void Qwen4Runtime::reset_state() {
     if (state_->gdn_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(state_->gdn_arena.data(), 0,
+                                 state_->gdn_arena.capacity_bytes(), stream_.get()));
+#else
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream_.get()));
+#endif
     }
     if (state_->ple_state_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(state_->ple_state_arena.data(), 0,
+                                 state_->ple_state_arena.capacity_bytes(), stream_.get()));
+#else
         CUDA_CHECK(cudaMemsetAsync(state_->ple_state_arena.data(), 0,
                                    state_->ple_state_arena.capacity_bytes(), stream_.get()));
+#endif
     }
     if (state_->qsa_tail_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(state_->qsa_tail_arena.data(), 0,
+                                 state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
+#else
         CUDA_CHECK(cudaMemsetAsync(state_->qsa_tail_arena.data(), 0,
                                    state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
+#endif
     }
     if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
         set_kv_mapped_tokens(state_->init_mapped_ctx);
@@ -885,24 +936,48 @@ void Qwen4Runtime::reset_state() {
     for (int f = 0; f < state_->num_full; ++f) {
         const std::size_t mapped_b = state_->qsa_pool_heaps[static_cast<std::size_t>(f)].mapped_bytes();
         if (mapped_b > 0 && state_->qsa_k_pool[f] != nullptr) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemsetAsync(state_->qsa_k_pool[f], 0, mapped_b, stream_.get()));
+#else
             CUDA_CHECK(cudaMemsetAsync(state_->qsa_k_pool[f], 0, mapped_b, stream_.get()));
+#endif
         }
     }
     if (state_->head_counters && state_->head_counter_bytes > 0) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(
+            hipMemsetAsync(state_->head_counters, 0, state_->head_counter_bytes, stream_.get()));
+#else
         CUDA_CHECK(
             cudaMemsetAsync(state_->head_counters, 0, state_->head_counter_bytes, stream_.get()));
+#endif
     }
     if (state_->moe_counters && state_->moe_counter_bytes > 0) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(
+            hipMemsetAsync(state_->moe_counters, 0, state_->moe_counter_bytes, stream_.get()));
+#else
         CUDA_CHECK(
             cudaMemsetAsync(state_->moe_counters, 0, state_->moe_counter_bytes, stream_.get()));
+#endif
     }
     if (state_->router_counters && state_->router_counter_bytes > 0) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
+                                 stream_.get()));
+#else
         CUDA_CHECK(cudaMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
                                    stream_.get()));
+#endif
     }
     if (state_->gdn_norm_counters && state_->gdn_norm_counter_bytes > 0) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemsetAsync(state_->gdn_norm_counters, 0, state_->gdn_norm_counter_bytes,
+                                 stream_.get()));
+#else
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_norm_counters, 0, state_->gdn_norm_counter_bytes,
                                    stream_.get()));
+#endif
     }
     state_->token_history.clear();
     state_->cur_pos = 0;
@@ -922,14 +997,26 @@ std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
 
 void Qwen4Runtime::save_device_checkpoint() {
     if (state_->gdn_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(state_->ckpt_gdn, state_->gdn_arena.data(),
+                                 state_->gdn_arena.capacity_bytes(), hipMemcpyDeviceToDevice,
+                                 stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_gdn, state_->gdn_arena.data(),
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,
                                    stream_.get()));
+#endif
     }
     if (state_->has_ple && state_->ple_state_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(state_->ckpt_ple, state_->ple_state_arena.data(),
+                                 state_->ple_state_arena.capacity_bytes(),
+                                 hipMemcpyDeviceToDevice, stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_ple, state_->ple_state_arena.data(),
                                    state_->ple_state_arena.capacity_bytes(),
                                    cudaMemcpyDeviceToDevice, stream_.get()));
+#endif
     }
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -937,24 +1024,46 @@ void Qwen4Runtime::save_device_checkpoint() {
     const std::size_t tail_b =
         static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
     for (int f = 0; f < state_->num_full; ++f) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(static_cast<std::byte*>(state_->ckpt_qsa_tail) +
+                                   static_cast<std::size_t>(f) * tail_b,
+                                 state_->qsa_k_tail[f], tail_b, hipMemcpyDeviceToDevice,
+                                 stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->ckpt_qsa_tail) +
                                        static_cast<std::size_t>(f) * tail_b,
                                    state_->qsa_k_tail[f], tail_b, cudaMemcpyDeviceToDevice,
                                    stream_.get()));
+#endif
     }
     if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
         for (int f = 0; f < state_->num_full; ++f) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(state_->ckpt_kv_k_win[f], state_->kv_k_win[f],
+                                     state_->ckpt_kv_win_bytes, hipMemcpyDeviceToDevice,
+                                     stream_.get()));
+            HIP_CHECK(hipMemcpyAsync(state_->ckpt_kv_v_win[f], state_->kv_v_win[f],
+                                     state_->ckpt_kv_win_bytes, hipMemcpyDeviceToDevice,
+                                     stream_.get()));
+#else
             CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_kv_k_win[f], state_->kv_k_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
                                        stream_.get()));
             CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_kv_v_win[f], state_->kv_v_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
                                        stream_.get()));
+#endif
         }
     }
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(state_->ckpt_logits, state_->dev_logits,
+                             static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_.get()));
+#else
     CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_logits, state_->dev_logits,
                                static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
                                cudaMemcpyDeviceToDevice, stream_.get()));
+#endif
     state_->ckpt_token_history = state_->token_history;
     state_->ckpt_pos = state_->cur_pos;
     state_->ckpt_rope_pos_delta = state_->rope_pos_delta;
@@ -962,14 +1071,26 @@ void Qwen4Runtime::save_device_checkpoint() {
 
 void Qwen4Runtime::restore_device_checkpoint() {
     if (state_->gdn_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(state_->gdn_arena.data(), state_->ckpt_gdn,
+                                 state_->gdn_arena.capacity_bytes(), hipMemcpyDeviceToDevice,
+                                 stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(state_->gdn_arena.data(), state_->ckpt_gdn,
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,
                                    stream_.get()));
+#endif
     }
     if (state_->has_ple && state_->ple_state_arena) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(state_->ple_state_arena.data(), state_->ckpt_ple,
+                                 state_->ple_state_arena.capacity_bytes(),
+                                 hipMemcpyDeviceToDevice, stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(state_->ple_state_arena.data(), state_->ckpt_ple,
                                    state_->ple_state_arena.capacity_bytes(),
                                    cudaMemcpyDeviceToDevice, stream_.get()));
+#endif
     }
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -977,19 +1098,35 @@ void Qwen4Runtime::restore_device_checkpoint() {
     const std::size_t tail_b =
         static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
     for (int f = 0; f < state_->num_full; ++f) {
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(state_->qsa_k_tail[f],
+                                 static_cast<const std::byte*>(state_->ckpt_qsa_tail) +
+                                     static_cast<std::size_t>(f) * tail_b,
+                                 tail_b, hipMemcpyDeviceToDevice, stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(state_->qsa_k_tail[f],
                                    static_cast<const std::byte*>(state_->ckpt_qsa_tail) +
                                        static_cast<std::size_t>(f) * tail_b,
                                    tail_b, cudaMemcpyDeviceToDevice, stream_.get()));
+#endif
     }
     if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
         for (int f = 0; f < state_->num_full; ++f) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(state_->kv_k_win[f], state_->ckpt_kv_k_win[f],
+                                     state_->ckpt_kv_win_bytes, hipMemcpyDeviceToDevice,
+                                     stream_.get()));
+            HIP_CHECK(hipMemcpyAsync(state_->kv_v_win[f], state_->ckpt_kv_v_win[f],
+                                     state_->ckpt_kv_win_bytes, hipMemcpyDeviceToDevice,
+                                     stream_.get()));
+#else
             CUDA_CHECK(cudaMemcpyAsync(state_->kv_k_win[f], state_->ckpt_kv_k_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
                                        stream_.get()));
             CUDA_CHECK(cudaMemcpyAsync(state_->kv_v_win[f], state_->ckpt_kv_v_win[f],
                                        state_->ckpt_kv_win_bytes, cudaMemcpyDeviceToDevice,
                                        stream_.get()));
+#endif
         }
     }
     state_->token_history = state_->ckpt_token_history;
@@ -1100,9 +1237,15 @@ void Qwen4Runtime::copy_logits_to_host(const float* logits_dev, std::span<float>
     SEPPIA_CHECK(logits_dev != nullptr &&
                      out_host.size() >= static_cast<std::size_t>(model_.vocab_size),
                  "qwen4::copy_logits_to_host: invalid buffer");
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(out_host.data(), logits_dev,
+                             static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
+                             hipMemcpyDeviceToHost, stream_.get()));
+#else
     CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev,
                                static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
                                cudaMemcpyDeviceToHost, stream_.get()));
+#endif
     cuda::sync_download(stream_.get());
 }
 

@@ -1,15 +1,30 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/arena.h"
+#include "core/hip/heap.h"
+#include "core/hip/memory.h"
+// HIP backend (P3.2c seam): alias cuda:: core types onto their hip:: mirrors
+// (MtpWeights/MtpDrafter members below stay backend-neutral).
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 #include "core/cuda/arena.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
+#endif
 #include "models/common/graph.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/qwen4_internal.h"
 #include "seppia/draft.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "seppia/bf16.h"
+#else
 #include <cuda_bf16.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>

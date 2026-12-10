@@ -1,22 +1,43 @@
 #include "models/qwen4/qwen4_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+#else
 #include "core/cuda/check.h"
+#endif
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#include "kernels/blas_hip/blas.h"
+#include "kernels/dense_hip/dense.h"
+#include "kernels/gdn_hip/gdn.h"
+#include "kernels/moe_hip/moe.h"
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
+#endif
 #include "models/common/weight_helpers.h"
 #include "nn/moe.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/rope_hip/rope.h"
+#else
 #include "kernels/rope/rope.h"
+#endif
 #include "models/common/suffix.h"
 #include "models/qwen4/qwen4_kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -157,9 +178,15 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
             kernels::dense::quantize_act_fp8(x.data, x.rows, x.cols, x_fp8.data, x_scales.data,
                                              c.stream);
             if (m_pad != x.rows) {
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemsetAsync(
+                    x_fp8.data + static_cast<std::size_t>(x.rows) * x.cols, 0,
+                    static_cast<std::size_t>(m_pad - x.rows) * x.cols, c.stream));
+#else
                 CUDA_CHECK(cudaMemsetAsync(
                     x_fp8.data + static_cast<std::size_t>(x.rows) * x.cols, 0,
                     static_cast<std::size_t>(m_pad - x.rows) * x.cols, c.stream));
+#endif
             }
         }
     } else {
@@ -229,21 +256,36 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             kernels::dense::quantize_act_fp8(x.data, x.rows, w.cols, x_fp8_local.data,
                                              x_scales_local.data, c.stream);
             if (m_pad != x.rows) {
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemsetAsync(
+                    x_fp8_local.data + static_cast<std::size_t>(x.rows) * w.cols, 0,
+                    static_cast<std::size_t>(m_pad - x.rows) * w.cols, c.stream));
+#else
                 CUDA_CHECK(cudaMemsetAsync(
                     x_fp8_local.data + static_cast<std::size_t>(x.rows) * w.cols, 0,
                     static_cast<std::size_t>(m_pad - x.rows) * w.cols, c.stream));
+#endif
             }
         }
         if (w.format != weights::DenseFormat::exl3) {
             kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
         }
         if (n_pad != w.rows) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemsetAsync(
+                w_fp8.data + static_cast<std::size_t>(w.rows) * w.cols, 0,
+                static_cast<std::size_t>(n_pad - w.rows) * w.cols, c.stream));
+            HIP_CHECK(hipMemsetAsync(w_scales.data + w.rows, 0,
+                                     static_cast<std::size_t>(n_pad - w.rows) * sizeof(float),
+                                     c.stream));
+#else
             CUDA_CHECK(cudaMemsetAsync(
                 w_fp8.data + static_cast<std::size_t>(w.rows) * w.cols, 0,
                 static_cast<std::size_t>(n_pad - w.rows) * w.cols, c.stream));
             CUDA_CHECK(cudaMemsetAsync(w_scales.data + w.rows, 0,
                                        static_cast<std::size_t>(n_pad - w.rows) * sizeof(float),
                                        c.stream));
+#endif
         }
         const bool ok = kernels::blas::fp8_gemm(
             x_q_ptr, w.cols, w_fp8.data, w.cols, y_pad.data, n_pad, false, m_pad, n_pad, w.cols,
@@ -492,9 +534,15 @@ void Qwen4Runtime::stage_embed_if_host(std::span<const int32_t> tokens) {
     for (int i = 0; i < n_tokens; ++i) {
         const int32_t id = tokens[static_cast<std::size_t>(i)];
         SEPPIA_CHECK(id >= 0 && id < model_.vocab_size, "qwen4: token id out of range");
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(
+            state_->dev_embed_stage + static_cast<std::size_t>(i) * model_.hidden,
+            base + static_cast<std::size_t>(id) * rb, rb, hipMemcpyHostToDevice, stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(
             state_->dev_embed_stage + static_cast<std::size_t>(i) * model_.hidden,
             base + static_cast<std::size_t>(id) * rb, rb, cudaMemcpyHostToDevice, stream_.get()));
+#endif
     }
 }
 
@@ -1286,7 +1334,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     };
 
     if (!is_prefill) {
-        const cudaStream_t main_stream = c.stream;
+        const Stream main_stream = c.stream;
         const bool is_exl3_moe = lw.moe.experts.w13_format == weights::ExpertFormat::exl3 ||
                                  lw.moe.experts.w2_format == weights::ExpertFormat::exl3;
         const bool use_exl3_v2 = !cache.active() &&
@@ -1468,7 +1516,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     }
 }
 
-void Qwen4Runtime::seal_step_all_layers(int m, cudaStream_t stream) const {
+void Qwen4Runtime::seal_step_all_layers(int m, Stream stream) const {
     if (!kv::is_sealed(state_->kv_fmt) || state_->num_full <= 0) return;
     kernels::attn::GqaSealStep st{};
     st.format = state_->kv_fmt;
@@ -1625,7 +1673,11 @@ void Qwen4Runtime::copy_wide_checkpoint(bool save) {
         if (bytes == 0 || live == nullptr) continue;
         void* const dst = save ? static_cast<void*>(base + off) : live;
         const void* const src = save ? live : static_cast<const void*>(base + off);
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_.get()));
+#endif
         off += math::align_up(bytes, k_align_bytes);
     }
 }
@@ -1666,9 +1718,15 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
             int32_t* const pinned_dst = state_->host_wide_tokens_pinned[pinned_slot];
             std::memcpy(pinned_dst, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
             auto tok_dev = c.alloc<int32_t>(n, 1);
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(tok_dev.data, pinned_dst,
+                                     static_cast<std::size_t>(n) * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, c.stream));
+#else
             CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, pinned_dst,
                                        static_cast<std::size_t>(n) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, c.stream));
+#endif
             emb_out = emb(c, tok_dev.data, n);
         }
         kernels_q4::broadcast_hc_init(emb_out.data, hc_state.data, n, hidden, hc_count, c.stream);
@@ -1823,10 +1881,17 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             record_taps ? c.alloc<uint16_t>(n, num_taps_ * hidden) : nn::Tensor<uint16_t>{};
         auto mrope_dev = has_images ? c.alloc<int32_t>(n, 3) : nn::Tensor<int32_t>{};
         if (has_images) {
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(
+                mrope_dev.data, mrope_thw.data() + static_cast<std::size_t>(pos0) * 3,
+                static_cast<std::size_t>(n) * 3 * sizeof(int32_t), hipMemcpyHostToDevice,
+                c.stream));
+#else
             CUDA_CHECK(cudaMemcpyAsync(
                 mrope_dev.data, mrope_thw.data() + static_cast<std::size_t>(pos0) * 3,
                 static_cast<std::size_t>(n) * 3 * sizeof(int32_t), cudaMemcpyHostToDevice,
                 c.stream));
+#endif
         }
         {
             auto sc = c.scope();
@@ -1838,9 +1903,15 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 emb_out = emb.forward_host(c, safe_toks);
             } else {
                 auto tok_dev = c.alloc<int32_t>(n, 1);
+#ifdef SEPPIA_HIP_BACKEND
+                HIP_CHECK(hipMemcpyAsync(tok_dev.data, safe_toks.data(),
+                                         static_cast<std::size_t>(n) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, c.stream));
+#else
                 CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, safe_toks.data(),
                                            static_cast<std::size_t>(n) * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, c.stream));
+#endif
                 emb_out = emb(c, tok_dev.data, n);
             }
             for (const EncodedImage& ei : encoded_imgs) {
@@ -1853,9 +1924,15 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                                       static_cast<std::size_t>(ov_lo - ei.begin) * row_bytes;
                     auto* dst = reinterpret_cast<std::byte*>(emb_out.data) +
                                 static_cast<std::size_t>(ov_lo - pos0) * row_bytes;
+#ifdef SEPPIA_HIP_BACKEND
+                    HIP_CHECK(hipMemcpyAsync(dst, src,
+                                             static_cast<std::size_t>(ov_hi - ov_lo) * row_bytes,
+                                             hipMemcpyDeviceToDevice, c.stream));
+#else
                     CUDA_CHECK(cudaMemcpyAsync(dst, src,
                                                static_cast<std::size_t>(ov_hi - ov_lo) * row_bytes,
                                                cudaMemcpyDeviceToDevice, c.stream));
+#endif
                 }
             }
             kernels_q4::broadcast_hc_init(emb_out.data, hc_state.data, n, hidden, hc_count,

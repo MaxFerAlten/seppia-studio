@@ -1,6 +1,15 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/memory.h"
+// HIP backend (P3.2c seam): alias cuda:: core types onto their hip:: mirrors
+// (VisionEncoder::encode returns cuda::DeviceBuffer = hip::DeviceBuffer).
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 #include "core/cuda/memory.h"
+#endif
 #include "models/common/vision_host.h"
 #include "models/qwen4/kernels/vision/vision.h"
 #include "seppia/gpu_facts.h"

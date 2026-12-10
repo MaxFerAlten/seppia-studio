@@ -1,11 +1,19 @@
 #include "models/qwen4/qwen4_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+#else
 #include "core/cuda/check.h"
+#endif
 #include "core/host/check.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -33,8 +41,13 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
     } else {
         sampler.sample(c, {masked, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
     }
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
+                             hipMemcpyDeviceToHost, stream));
+#else
     CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
                                cudaMemcpyDeviceToHost, stream));
+#endif
     cuda::sync_download(stream);
     return *st.host_out_token_pinned;
 }
@@ -56,11 +69,19 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     state_->last_set_m = m;
     state_->cur_pos = position;
 
+#ifdef SEPPIA_HIP_BACKEND
+    HIP_CHECK(hipMemcpyAsync(state_->dev_tokens, state_->host_tokens_pinned,
+                             static_cast<std::size_t>(m) * sizeof(int32_t),
+                             hipMemcpyHostToDevice, stream_.get()));
+    HIP_CHECK(hipMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
+                             hipMemcpyHostToDevice, stream_.get()));
+#else
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, state_->host_tokens_pinned,
                                static_cast<std::size_t>(m) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_.get()));
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
                                cudaMemcpyHostToDevice, stream_.get()));
+#endif
 }
 
 const float* Qwen4Runtime::run_step(int m) { return run_decode_impl(m, true, false); }
@@ -123,9 +144,15 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
         }
         sampler.argmax(lm_ctx, {slice_logits, slice_m, model_.vocab_size}, state_->dev_argmax,
                        model_.vocab_size, hws);
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpyAsync(state_->host_draft_tokens_pinned, state_->dev_argmax,
+                                 static_cast<std::size_t>(slice_m) * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream_.get()));
+#else
         CUDA_CHECK(cudaMemcpyAsync(state_->host_draft_tokens_pinned, state_->dev_argmax,
                                    static_cast<std::size_t>(slice_m) * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_.get()));
+#endif
         cuda::sync_download(stream_.get());
 
         for (int j = 0; j < slice_m; ++j) {
@@ -432,9 +459,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
             sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
                            model_.vocab_size, vsc, hws);
+#ifdef SEPPIA_HIP_BACKEND
+            HIP_CHECK(hipMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                     sizeof(kernels::head::AcceptResult), hipMemcpyDeviceToHost,
+                                     stream_.get()));
+#else
             CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                        stream_.get()));
+#endif
             cuda::sync_download(stream_.get());
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);

@@ -2,8 +2,13 @@
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/check.h"
+#include "core/hip/uploader.h"
+#else
 #include "core/cuda/check.h"
 #include "core/cuda/uploader.h"
+#endif
 #include "core/host/check.h"
 #include "core/host/log.h"
 #include "core/host/checkpoint.h"
@@ -11,14 +16,23 @@
 #include "core/host/math.h"
 #include "core/host/os.h"
 #include "core/host/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#include "kernels/moe_hip/cache.h"
+#else
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
+#endif
 #include "models/common/host_stage.h"
 #include "models/common/weight_helpers.h"
 #include "models/common/nvfp4_reorder.h"
 #include "seppia/kv.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime_api.h>
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -160,8 +174,13 @@ class Loader {
     uint32_t read_exl3_bad_count() const {
         if (!exl3_bad_cnt_) return 0u;
         uint32_t host_cnt = 0u;
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(
+            hipMemcpy(&host_cnt, exl3_bad_cnt_.data(), sizeof(uint32_t), hipMemcpyDeviceToHost));
+#else
         CUDA_CHECK(
             cudaMemcpy(&host_cnt, exl3_bad_cnt_.data(), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+#endif
         return host_cnt;
     }
 
@@ -196,7 +215,11 @@ class Loader {
             if (!pending_exl3_transcode_.empty()) {
                 if (!exl3_bad_cnt_) {
                     exl3_bad_cnt_ = cuda::DeviceBuffer(256);
+#ifdef SEPPIA_HIP_BACKEND
+                    HIP_CHECK(hipMemsetAsync(exl3_bad_cnt_.data(), 0, sizeof(uint32_t), stream_));
+#else
                     CUDA_CHECK(cudaMemsetAsync(exl3_bad_cnt_.data(), 0, sizeof(uint32_t), stream_));
+#endif
                 }
                 auto* bad_ptr = static_cast<uint32_t*>(exl3_bad_cnt_.data());
                 for (const Exl3TranscodeJob& j : pending_exl3_transcode_) {
@@ -1648,12 +1671,21 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         weights::Dense{d_raw.data(), nullptr, nullptr, nullptr, rows, hidden, 0,
                                        efmt},
                         d_bf16.data(), stream);
+#ifdef SEPPIA_HIP_BACKEND
+                    HIP_CHECK(hipMemcpyAsync(
+                        dst_bf + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                        d_bf16.data(),
+                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden) *
+                            sizeof(uint16_t),
+                        hipMemcpyDeviceToHost, stream));
+#else
                     CUDA_CHECK(cudaMemcpyAsync(
                         dst_bf + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
                         d_bf16.data(),
                         static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden) *
                             sizeof(uint16_t),
                         cudaMemcpyDeviceToHost, stream));
+#endif
                 }
                 cuda::sync_setup(stream);
             } else {

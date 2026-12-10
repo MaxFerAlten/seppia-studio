@@ -1,7 +1,17 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/memory.h"
+#include "core/hip/stream.h"
+// HIP backend (P3.2c seam): alias cuda:: core types onto their hip:: mirrors
+// (WeightStorage/LayerStreamer members below stay backend-neutral).
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 #include "core/cuda/memory.h"
 #include "core/cuda/stream.h"
+#endif
 #include "core/host/bump.h"
 #include "core/host/checkpoint.h"
 #include "seppia/gpu_facts.h"
