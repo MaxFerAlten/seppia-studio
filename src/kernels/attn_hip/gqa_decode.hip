@@ -1925,10 +1925,22 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
     }
 
     const int scalar_cutoff = kv::is_sealed(args.format) ? 256 : 128;
+#if defined(SEPPIA_HIP_ENABLE_TC)
     const bool use_tc_dense_m =
         (guaranteed_dense && args.m >= 2 && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
     const bool use_tc_split =
         (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+#else
+    // HIP phase 3 (interim, chunk D0b): the TC decode kernels are CUDA/PTX
+    // reference bodies compiled only under SEPPIA_HIP_ENABLE_TC; selecting
+    // them here would hit the fail-loud branches in run_gqa_decode. Route
+    // everything to the scalar kernel — correct for any m/format/splits,
+    // just slower — until the AMD WMMA ports land (chunks D1/D2 re-enable
+    // TC routing under their own gate).
+    (void)scalar_cutoff;
+    const bool use_tc_dense_m = false;
+    const bool use_tc_split = false;
+#endif
 
     const int q_groups = (args.shape.gqa() + 7) / 8;
     const bool host_direct_short =
