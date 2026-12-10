@@ -101,18 +101,27 @@ struct __nv_bfloat16 {
 struct __nv_bfloat162 {
     __nv_bfloat16 x, y;
 };
+// Raw fp16 bit storage (real CUDA: cuda_fp16.h; member `x` matches).
+// The L0 gdn test round-trips fp16 through it.
+struct __half_raw {
+    unsigned short x;
+};
 struct __half {
     unsigned short __x;
+    __half() = default;
+    __half(__half_raw r) : __x(r.x) {}
+    operator __half_raw() const { return __half_raw{__x}; }
 };
 struct __half2 {
     __half x, y;
 };
 
 // Conversion helpers used by the L0 test harness (real CUDA: inline in
-// <cuda_bf16.h>/<cuda_fp16.h>). Declaration-only; the return type is
-// truthful because host code consumes the result.
+// <cuda_bf16.h>/<cuda_fp16.h>). Declaration-only; the return types are
+// truthful because host code consumes the results.
 float __bfloat162float(__nv_bfloat16);
 float __half2float(__half);
+__half __float2half_rn(float);
 
 // Toolkit version guard identifier used by a few host #ifs. Value is
 // arbitrary-but-plausible; it only steers local preprocessor branches.
