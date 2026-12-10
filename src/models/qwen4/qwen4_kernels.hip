@@ -102,6 +102,14 @@ __device__ __forceinline__ void emit_q8_1_warp32(float xf, int32_t* dst_qs, floa
     if (lane == 0) *dst_ds = make_float2(d, d * static_cast<float>(qsum));
 }
 
+// Wave64 note (HIP): shfl_down with offset<32 crosses 32-lane group boundaries
+// on a 64-wide wave (lane 16 + 16 lands in the next group), yet these reductions
+// stay exact: the consuming lanes (tid%32==0; phase-2 lane 0) have dependency
+// cones that never leave their own group, so smem[warp] receives the same 8
+// group sums as on CUDA, and phase 2's duplicate write (tid 0 and tid 32) stores
+// identical values. Verified by wave64 semantic simulation (R10); do not "fix"
+// the masks/offsets without re-deriving this. Same phase-1 argument applies to
+// block_reduce_sum_fast_256 below (its phase 2 is a serial smem read).
 template <int k_n_threads = k_threads>
 __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
 #pragma unroll
