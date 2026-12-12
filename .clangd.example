@@ -79,6 +79,6 @@ CompileFlags:
 # Patterns are full-path regexes (.* prefixes keep them working under both
 # match- and search-style PathMatch interpretation).
 If:
-  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*engine/hip/.*|.*tier/hip/.*|.*models/common/edit_hip\.cpp$|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$|.*tests/l0/hip_compat/.*|.*tests/l0/l0_hip_shim\.h$
+  PathMatch: .*/(core|gpu)/(cuda|hip)/.*|.*engine/hip/.*|.*tier/hip/.*|.*models/common/edit_hip\.cpp$|.*kernels/[A-Za-z0-9_]+_hip/.*|.*kernels/(common|blas|dense|attn|moe|gdn|head|norm|rope|control)/.*\.cuh$|.*kernels/blas/blas\.cpp$|.*\.cu$|.*\.hip$|.*models/[A-Za-z0-9_]+/kernels/.*|.*models/common/vision_kernels\.cuh$|.*tests/l0/hip_compat/.*|.*tests/l0/l0_hip_shim\.h$|.*tests/l0/.*\.cpp$
 Diagnostics:
   Suppress: '*'

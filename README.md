@@ -7,11 +7,12 @@
 </p>
 
 <h3 align="center">
-Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini with 1M context on one 24 GiB GPU
+Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini with 1M context on one 24 GiB GPU<br/>
+<sub>AMD HIP/ROCm fork — experimental, verified on RDNA3 (gfx1100)</sub>
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why seppia</b></a> | <a href="#run-1m-context-in-60-seconds"><b>1M Context Quickstart</b></a> | <a href="#how-1m-context-fits-in-24-gib"><b>How 1M Fits in 24 GiB</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="#references--credits"><b>References</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why seppia</b></a> | <a href="#run-1m-context-in-60-seconds"><b>1M Context Quickstart</b></a> | <a href="#how-1m-context-fits-in-24-gib"><b>How 1M Fits in 24 GiB</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="docs/HIP.md"><b>HIP/ROCm</b></a> | <a href="#references--credits"><b>References</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 ---
@@ -20,12 +21,13 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
 
 > [!NOTE]
-> **Fork notice — HIP/ROCm adaptation (work in progress):** this fork carries an in-progress
-> adaptation of Seppia to **AMD HIP/ROCm**, targeting **RDNA3** (`gfx1100`, e.g. RX 7900 XTX)
-> and **RDNA4** (`gfx1200`/`gfx1201`). Upstream Seppia is CUDA-only. Feasibility assessment and
-> phase-0 de-risking are complete (VMM, graphs, wave32, and hipBLASLt verified on `gfx1100`);
-> the HIP backend lands behind Seppia's existing six seams. A part-by-part roadmap is maintained
-> out-of-tree. This fork is not affiliated with or endorsed by Sfumato AI.
+> **Fork notice — AMD HIP/ROCm port (experimental):** this fork adds an **AMD HIP/ROCm**
+> backend for **RDNA3** (`gfx1100`, e.g. RX 7900 XTX), verified end to end on ROCm 7.2.4.
+> **RDNA4** (`gfx1200`/`gfx1201`) is planned and not yet validated. On `gfx1100`, 512k
+> context and loop T=2 run; native MTP speculative decode reaches ~88 tok/s at 512k vs
+> ~58 tok/s plain (see [docs/HIP.md](docs/HIP.md)). Not ported on HIP: Inkling-2, SealKV,
+> non-MTP drafters, GPU vision, and IQ1/IQ2/IQ3 quantization (`q3_k` included). Upstream
+> Seppia is CUDA-only. This fork is not affiliated with or endorsed by Sfumato AI.
 
 <p align="center">
   <b>Anthropic has banned us for developing this, so we are now using Gemini Neon.</b>
@@ -394,9 +396,19 @@ cmake --workflow --preset cpu-tests                    # CPU unit tests, no GPU 
 
 Every `sm_86` and `sm_89` kernel is verified at zero register spills (`STACK:0 LOCAL:0`) via `cuobjdump`.
 
+### AMD HIP/ROCm (this fork)
+
+```bash
+export ROCM_PATH=/opt/rocm                                # your ROCm root
+cmake --preset gfx1100 && cmake --build --preset gfx1100 -j    # RDNA3 -> ./build/gfx1100/seppia
+```
+
+The HIP build needs the ROCm HIP runtime and `hipBLASLt`. Ported features, limitations, and
+`gfx1100` benchmarks are in [docs/HIP.md](docs/HIP.md).
+
 CLI subcommands: `seppia serve`, `seppia bench`, `seppia ppl`, `seppia validate`, `seppia warmup`, `seppia suffix-build`, and `seppia doctor` (`--json`). Run `seppia <cmd> --help` for quantization, KV parking, NVMe spill, and vision streaming flags.
 
-Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md)
+Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md) · [HIP/ROCm Port](docs/HIP.md)
 
 ---
 
@@ -477,6 +489,7 @@ Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [Seal
 - **Commercial License required for:** Organizations with **Total Finances >= USD $1,000,000** using `seppia` in production, white-label/managed hosting on behalf of `>= $1M` entities, or standalone general-purpose hosted inference APIs competing with Sfumato AI.
 - **Third-party notices & weights:** Vendored library licenses are documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Pretrained model weights (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `DFlash2`, community quants, etc.) are not covered by `seppia`'s license and remain subject to their respective upstream licenses.
 - **Contributing:** All external pull requests require signing the [Sfumato AI CLA](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- **This fork:** the AMD HIP/ROCm port is an independent fork and is not affiliated with or endorsed by Sfumato AI. The upstream CLA and commercial-license contacts apply to the upstream project only. See [docs/HIP.md](docs/HIP.md).
 
 ### Commercial Licensing & Enterprise
 

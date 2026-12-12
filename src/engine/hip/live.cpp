@@ -175,8 +175,8 @@ class LiveEngine final : public Engine {
             // HIP backend (P3.2d): draft::make dispatches to the inkling2/dflash2
             // GPU libraries (dspark.cpp), which are not ported (gated families).
             // Fail loud for any non-none kind instead of linking them; kind==none
-            // simply leaves no drafter. Native MTP fails louder in
-            // make_mtp_drafter() (stage-1 gate).
+            // simply leaves no drafter. Native MTP is constructed above and no
+            // longer reaches this branch.
             if (drafter_kind != draft::Kind::none) {
                 throw std::runtime_error("drafter kind '" +
                                          std::string(draft::name_of(drafter_kind)) +
