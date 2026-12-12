@@ -31,6 +31,13 @@ void register_builtin_models() {
 
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
                                          bool allow_pruned_unembed, bool enable_spec) {
+    // Loop (T>1) is HIP-only; the CUDA backend carries no loop kernels (see
+    // kernels/loop/loop_cuda_stub). Fail loud here instead of silently dropping the
+    // loop fields and running T=1.
+    if (resolved.options.loop_passes > 1 || resolved.options.loop_adapter_path.has_value()) {
+        throw std::invalid_argument(
+            "loop (T>1) is not supported on the CUDA backend; use the HIP backend");
+    }
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;

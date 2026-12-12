@@ -31,6 +31,7 @@ namespace cuda = hip;
 #include "kernels/head/head.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "kernels/loop/loop_cuda_stub.h"
 #endif
 #include "models/common/graph.h"
 #include "models/common/model.h"

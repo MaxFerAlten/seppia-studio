@@ -649,12 +649,14 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/qwen4_spec.cpp
     src/models/qwen4/vision.cpp
     src/models/qwen4/kernels/vision/vision.cu
+    src/kernels/loop/loop_cuda_stub.cpp
   )
   target_link_libraries(seppia_model_qwen4 PUBLIC
     seppia_model_qwen4_host
     seppia_models_common
     seppia_kernels_gdn
     seppia_kernels_control
+    seppia_loop_adapter_host
   )
 
   seppia_library(seppia_engine_cuda src/engine/cuda)
