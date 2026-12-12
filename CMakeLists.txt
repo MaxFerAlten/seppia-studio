@@ -365,7 +365,9 @@ if(SEPPIA_ENABLE_HIP)
   # tier_hip + models_common_hip + model_qwen4_hip (mirrors the CUDA
   # seppia_engine_cuda block; inkling2 stays gated — engine_host already
   # carries inkling2_host, which provides edit::parse for the edit_hip.cpp
-  # shim). SEPPIA_HIP_BACKEND=1 makes the shared seam (include/seppia/types.h)
+  # shim living in this directory (globbed; moved from models/common at the
+  # lint fix — common stays model-agnostic). SEPPIA_HIP_BACKEND=1 makes the
+  # shared seam (include/seppia/types.h)
   # resolve seppia::Stream to hipStream_t for these TUs, matching the kernel libs.
   seppia_library(seppia_engine_hip src/engine/hip)
   seppia_link(seppia_engine_hip PUBLIC
@@ -399,13 +401,12 @@ if(SEPPIA_ENABLE_HIP)
 
   # P3.2d: models/common HIP mirror. Stands in for the unported CUDA
   # seppia_models_common: vision_host.cpp (streamed vision-tower weight
-  # staging, #ifdef-seamed for both backends) + edit_hip.cpp (shim providing
-  # seppia::edit::load on HIP, copied from the CUDA-only inkling2 TU).
-  # dflash2 stays out: its only closure entry was draft::make, gated in
-  # engine/hip/live.cpp.
+  # staging, #ifdef-seamed for both backends). The edit::load HIP shim moved
+  # to src/engine/hip/edit_hip.cpp (lint: common stays model-agnostic; only
+  # engine/hip consumes edit::load). dflash2 stays out: its only closure
+  # entry was draft::make, gated in engine/hip/live.cpp.
   seppia_static_library(seppia_models_common_hip
     src/models/common/vision_host.cpp
-    src/models/common/edit_hip.cpp
   )
   seppia_link(seppia_models_common_hip PUBLIC seppia_core_hip seppia_models_common_host)
   target_compile_definitions(seppia_models_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
@@ -429,8 +430,8 @@ if(SEPPIA_ENABLE_HIP)
   # (#else branches). Link list mirrors the CUDA block: gdn + control kernels
   # are listed explicitly because nn does not carry them (same as CUDA
   # seppia_nn); models_common_host (registry/qcache/suffix/nvfp4_reorder/
-  # dflash2_host) + models_common_hip (vision_host/edit_hip for the vision.cpp
-  # vh:: symbols) stand in for the unported seppia_models_common GPU lib.
+  # dflash2_host) + models_common_hip (vision_host for the vision.cpp vh::
+  # symbols) stand in for the unported seppia_models_common GPU lib.
   # Static-lib stage: the final executable link lands with the CLI (P3.2d).
   seppia_static_library(seppia_model_qwen4_hip
     src/models/qwen4/mtp.cpp

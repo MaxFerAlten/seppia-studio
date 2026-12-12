@@ -1,4 +1,8 @@
-// HIP backend shim (P3.2d): seppia::edit::load for HIP builds.
+// HIP backend shim (P3.2d): seppia::edit::load for HIP builds. Lives in
+// src/engine/hip (moved from models/common 2026-12-12: common must stay
+// model-agnostic — perf-lint layer-include-leak — and the only edit::load
+// consumers are engine/hip live.cpp + validate.cpp; engine may include family
+// headers, common may not).
 //
 // WHY this file exists: upstream edit::load lives in models/inkling2/inkling2.cpp
 // (lines 37-75), a CUDA-only TU — the inkling2 family is gated on the HIP
@@ -11,7 +15,7 @@
 //
 // COPIED FROM models/inkling2/inkling2.cpp:37-75 at P3.2d; keep in sync if
 // upstream evolves edit::load. The CUDA build does not compile this file
-// (HIP-only path via seppia_models_common_hip), so the original remains
+// (HIP-only path via seppia_engine_hip), so the original remains
 // authoritative there.
 #include "models/inkling2/edit.h"
 
