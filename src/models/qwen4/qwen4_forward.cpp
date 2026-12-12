@@ -809,7 +809,16 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
 
     bool out_q8 = false;
     bool norm_done = false;
-    if (!is_prefill) {
+#ifdef SEPPIA_HIP_BACKEND
+    // Wide verify (m <= 8) on HIP: run the GDN recurrence through the decode
+    // branch so per-token state snapshots are recorded. The accepted prefix can
+    // then be restored with rollback_recurrent_to instead of replaying it
+    // through run_wide_layers a second time.
+    const bool snap_prefill = is_prefill && record_snapshots && tokens <= k_max_decode_m;
+#else
+    const bool snap_prefill = false;
+#endif
+    if (!is_prefill || snap_prefill) {
         if (!c.is_measuring()) {
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
@@ -1894,7 +1903,7 @@ void Qwen4Runtime::copy_wide_checkpoint(bool save) {
 
 Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t> tokens, int pos0,
                                                         int pinned_slot, bool record_taps,
-                                                        bool need_final_h) {
+                                                        bool need_final_h, bool record_snapshots) {
     const int n = static_cast<int>(tokens.size());
     SEPPIA_CHECK(n > 0 && n <= draft::k_suffix_wide_max_tokens + 1 && n <= prefill_chunk_cap(),
                  "qwen4::run_wide_layers: width out of range");
@@ -1960,7 +1969,8 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
             }
             run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                       next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr,
-                      nullptr, true, false, false, record_taps ? taps.data : nullptr, pass);
+                      nullptr, true, false, record_snapshots, record_taps ? taps.data : nullptr,
+                      pass);
             if (state_->has_ple && il == ple_layer) {
                 state_->ple_consumed_event.record(stream_.get());
                 state_->ple_dev_in_use = true;
@@ -1987,7 +1997,8 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
                 loop_mixer_step(il, c, hc_state);
                 run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                           next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr,
-                          nullptr, true, false, false, record_taps ? taps.data : nullptr, p);
+                          nullptr, true, false, record_snapshots, record_taps ? taps.data : nullptr,
+                          p);
             }
             kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, n * hc_dim,
                                            c.stream);

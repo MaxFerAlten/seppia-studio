@@ -117,7 +117,15 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     const int m = static_cast<int>(batch_tokens.size());
     const int k_draft = m - 1;
     copy_wide_checkpoint(true);
-    const WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true);
+#ifdef SEPPIA_HIP_BACKEND
+    // Narrow wide-verify (m <= k_max_decode_m) records per-token GDN snapshots so
+    // the accepted prefix can be restored by copy instead of a full replay.
+    const bool record_snapshots = m <= k_max_decode_m;
+#else
+    const bool record_snapshots = false;
+#endif
+    const WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true,
+                                           record_snapshots);
 
     WideVerifyOut out{0, 0, wp.taps_ptr};
     const nn::LmHead lm_head = make_lm_head();
@@ -545,10 +553,24 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         if (keep_acc < k_draft) {
             if (wide_verify) {
+#ifdef SEPPIA_HIP_BACKEND
+                // Narrow wide-verify recorded per-token snapshots (m <= 8): restore
+                // the accepted prefix by copy. round_taps_ptr already points at the
+                // verify's hc rows, so advance() picks row keep_acc without a replay.
+                if (k_draft + 1 <= k_max_decode_m) {
+                    rollback_recurrent_to(keep_acc);
+                } else {
+                    round_taps_ptr = replay_wide_accepted(
+                        std::span<const int32_t>(batch_tokens.data(),
+                                                 static_cast<std::size_t>(keep_acc + 1)),
+                        round_pos, need_dflash_taps, taps_dev);
+                }
+#else
                 round_taps_ptr = replay_wide_accepted(
                     std::span<const int32_t>(batch_tokens.data(),
                                              static_cast<std::size_t>(keep_acc + 1)),
                     round_pos, need_dflash_taps, taps_dev);
+#endif
             } else {
                 rollback_recurrent_to(keep_acc);
             }
