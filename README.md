@@ -91,6 +91,22 @@ the same card, but that is a different quant (`IQ3_XXS`) and config — treat it
 order-of-magnitude reference only (roughly 2–3× gap). Decode, by contrast, is close to the
 reference for day-to-day chat.
 
+**Next steps for whoever picks this up** (suggestions, not promises):
+
+- **Add IQ3_XXS / i-quant support** (`iq1_m`, `iq2_xxs/xs/s`, `iq3_xxs/s`). A ~15 GB
+  model fits fully in 24 GiB, so every expert stays resident: this should raise decode
+  throughput and free the pinned host RAM currently used to park experts (and lets the
+  MTP window pay off at 512k without spilling). This is the single most valuable next step.
+- **Port a `dflash2` (or `suffix`) drafter.** The native MTP head is limited; a
+  block-diffusion drafter may fix part of the speculative-decode problems (acceptance and
+  verify cost). Its GPU libraries are not ported yet.
+- **Finish A2** (tensor-core dense/attention for m=2..8): tighter decode and bit-exact
+  spec-invariance at temperature 0.
+
+No further development is planned here; if you take it further, please keep the BUSL-1.1
+license and the limitations above intact. PRs/issues are welcome from whoever wants to pick
+it up.
+
 **Build & run** and the full ported/limitations matrix: [docs/HIP.md](docs/HIP.md).
 
 **License & authorship:** BUSL-1.1 (inherited from upstream; converts to Apache-2.0 after
