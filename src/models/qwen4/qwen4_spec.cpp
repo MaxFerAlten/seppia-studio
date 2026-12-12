@@ -452,6 +452,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     state_->host_draft_tokens_pinned[i];
             }
 
+#ifdef SEPPIA_HIP_BACKEND
+            // HIP: the narrow decode batch path (attn::decode m>=2) requires tensor cores
+            // (phase 2: TC off) and fails loud, so temp0/no-penalty narrow verify is
+            // rerouted through the wide/prefill path. CUDA keeps the original decode path
+            // (the `if`/`else` below is compiled out there, leaving the plain decode block).
             if (can_wide_verify) {
                 // A1 reroute: temp0 narrow verify rides the wide/prefill path.
                 // attn::decode m>=2 requires tensor cores (HIP phase 2: TC off), so the
@@ -465,9 +470,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 next_tok = wv.next_tok;
                 round_taps_ptr = wv.taps_ptr;
                 wide_verify = true;
-            } else {
-                // temp>0 / penalties: decode batch path. attn m>=2 needs tensor cores
-                // (HIP phase 2) -> fails loud on HIP; the full decode TC port is A2 (later).
+            } else
+#endif
+            {
+                // Decode batch path: HIP temp>0/penalties (attn m>=2 needs tensor cores -> A2
+                // later), and the original CUDA narrow verify (pre-9a90ed8).
                 set_inputs(std::span<const int32_t>(batch_tokens.data(),
                                                 static_cast<std::size_t>(m)),
                            round_pos);
