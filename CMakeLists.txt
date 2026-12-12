@@ -407,6 +407,7 @@ if(SEPPIA_ENABLE_HIP)
   # entry was draft::make, gated in engine/hip/live.cpp.
   seppia_static_library(seppia_models_common_hip
     src/models/common/vision_host.cpp
+    src/models/common/dflash2_topk_hip.hip
   )
   seppia_link(seppia_models_common_hip PUBLIC seppia_core_hip seppia_models_common_host)
   target_compile_definitions(seppia_models_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)

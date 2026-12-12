@@ -606,14 +606,9 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
             kernels::dense::gemv_topk(final_h.data, 1, hidden, hw, valid_v, top_k, stage_vals.data,
                                       stage_ids.data, rt_.cfg_.facts,
                                       rt_.cfg_.profile.precision.paths, c.stream);
-#ifdef SEPPIA_HIP_BACKEND
-            (void)out_val;
-            mtp_dflash2_gate();
-#else
             dflash2::kernels::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
                                          0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
                                          c.stream, hw.row_map);
-#endif
             emit_commit();
         }
         return;
@@ -1614,22 +1609,16 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens) {
-#ifdef SEPPIA_HIP_BACKEND
-    // HIP backend (P3.2c): MTP/speculative decode needs the dflash2 top-k
-    // kernels (CUDA-only; full port = P3.2d). Fail loud at request time with
-    // an actionable message instead of constructing a half-working drafter.
-    (void)rt;
-    (void)kind;
-    (void)settings;
-    (void)max_ctx_tokens;
-    mtp_dflash2_gate();
-#else
+    // HIP: the dflash2 top-k merge kernel is now ported (dflash2_topk_hip.hip) and
+    // the gemv_topk staging kernel was already on HIP, so the MTP drafter path is
+    // constructible on HIP. The pruned topk_candidates fallback below stays gated
+    // (CUDA-only) — the MTP head (Q8_0 int8) selects the gemv path, so the fallback
+    // is not reached; a non-gemv head on HIP fails loud there instead.
     if (kind == draft::Kind::hybrid ||
         (kind == draft::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
         return std::make_unique<HybridMtpDrafter>(rt, settings, max_ctx_tokens, kind);
     }
     return std::make_unique<MtpDrafter>(rt, settings, max_ctx_tokens);
-#endif
 }
 
 void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens) {
