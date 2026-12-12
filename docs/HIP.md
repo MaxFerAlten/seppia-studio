@@ -1,10 +1,12 @@
 # HIP / ROCm port (fork)
 
-This fork adds an **AMD HIP/ROCm** backend to Seppia. Upstream Seppia is CUDA-only;
-this backend lives behind the same seams and keeps the CUDA path unchanged.
+> **Handoff: finished experiment, not maintained.** This fork adapts Seppia to **AMD
+> HIP/ROCm**. It is published as-is: take it, fork it, or read it. Unsupported features
+> fail loud rather than silently producing wrong output.
 
-> **Status: experimental.** Only the pieces listed below were ported and exercised.
-> Unsupported features fail loud rather than silently producing wrong output.
+This fork adds an AMD HIP/ROCm backend. Upstream Seppia is CUDA-only; the HIP code lives
+behind the same seams. CUDA sources were reorganized and seamed during the port; CUDA
+behaviour is intended to be unchanged but was **not re-verified** in this fork.
 
 ## Verified hardware
 
@@ -19,7 +21,7 @@ this backend lives behind the same seams and keeps the CUDA path unchanged.
 | Area | State |
 |---|---|
 | CMake backend (`SEPPIA_ENABLE_HIP`), `gfx1100` preset, ROCm discovery | working |
-| `core/hip`, `gpu/hip` (device facts probe), `blas_hip` (hipBLASLt) | working |
+| `core/hip`, `gpu/hip` (device facts probe), `blas_hip` (hipBLASLt) | working (some hipBLASLt fp8/pinned-algo paths marked `TODO(verify)`) |
 | Kernel mirrors: `common`, `norm`, `rope`, `head`, `control` | working |
 | `dense_hip` | mirror; multi-token (m>=2) uses a software/vec fallback (TC bodies not ported) |
 | `attn_hip` | GQA prefill (dense + sparse QSA) on AMD wave32 WMMA; **GQA decode is scalar m=1..8** |
@@ -28,24 +30,27 @@ this backend lives behind the same seams and keeps the CUDA path unchanged.
 | `loop_hip` | looped-adapter loader, LoRA-apply, CrossPassMixer, sticky gate; **T=2** on decode/prefill/verify |
 | Qwen4 model host layer + kernels + `nn` layer + engine glue | working |
 | Native **MTP** drafter (top-k helpers ported) and speculative decode | working |
+| MTP for **>32K contexts** (upstream `#102` `MtpWindow`) | ported and verified |
 | KV | `fp8` (and `bf16`); `--kv-grow`, `--kv-disk` parking |
 | **512k context**, loop **T=2** | working on `gfx1100` |
 | L0 kernel tests (moe cache/experts, dense, attention, bitlock, pruned unembed, gdn, WMMA) | registered and runnable on the GPU box |
 
 ### Speculative decode on HIP
 
-At `temperature=0` the narrow verify uses the decode batch path; on HIP Qwen4 full
-attention runs through `attn::gqa_decode` (a scalar kernel that handles m=1..8), so the
-decode path is both correct and faster than routing narrow verify through the prefill
-path. A previously added HIP-only reroute is now opt-in via
-`SEPPIA_HIP_A1_REROUTE=1`. Spec decode also works at `temperature>0` and with
-presence/frequency penalties.
+At `temperature=0` the narrow verify uses the decode batch path; Qwen4 full attention runs
+through `attn::gqa_decode` (a scalar kernel that handles m=1..8), so the decode path is
+both correct and faster than routing narrow verify through the prefill path. Spec decode
+also works at `temperature>0` and with presence/frequency penalties.
+
+The drafter keeps a **sliding 32K position window** (`MtpWindow`): without it, acceptance
+collapses to zero past 32K prompt tokens (measured: 0 accepted tokens over 299 rounds at a
+36k prompt before the port; 169/130 rounds after).
 
 ## Known limitations (fail loud)
 
 - **Only the `qwen4` family** is registered on HIP; `inkling2` is not.
 - **No tensor-core `attn::decode` (m>=2)** — that path is used by the legacy/inkling2
-  decode and is not needed by Qwen4.
+  decode and is not needed by Qwen4; HIP uses software/scalar fallbacks instead.
 - **SealKV (`seal2/3/4`) is not ported** on HIP; use `kv=bf16` or `kv=fp8`.
 - **Drafters:** only native **MTP** works. `suffix`, `dflash2`, `dspark` and the GPU
   `hybrid` drafter fail loud (their GPU libraries are not ported).
@@ -56,6 +61,7 @@ presence/frequency penalties.
   **IQ1/IQ2/IQ3 (`iq1_m`, `iq2_xxs/xs/s`, `iq3_xxs/s`) are not supported** — a model that
   uses them (e.g. a mixed "IQ3_XXS" quant) is rejected at load time with
   `unsupported ggml_type`. `q3_k` is not supported either.
+- **CI:** intentionally none. Build and test by hand with the commands below.
 
 ## Build
 
@@ -66,29 +72,38 @@ cmake --build --preset gfx1100 -j   # -> build/gfx1100/seppia
 ```
 
 The HIP build needs the ROCm HIP runtime and `hipBLASLt`. Do not build the HIP target
-with the CUDA toolkit. The CUDA build is unaffected.
+with the CUDA toolkit. The CUDA target is not re-verified here.
 
 ## Tests
 
 - CPU tests: `cmake --workflow --preset cpu-tests`.
+- MTP window unit test: `ctest --test-dir build/gfx1100 -R qwen4_mtp_window`.
 - L0 GPU tests are registered for the HIP build; run them **on the GPU box**, e.g.
   `ctest --test-dir build/gfx1100 -L l0` (the `gfx1100` test preset only drives `cpu`).
 - The authoritative compile/run gate lives on the AMD box; clangd on a machine without
   ROCm reports false errors for the `*_hip` sources (see `.clangd`).
+
+Not covered: CUDA re-verification, RDNA4, bit-exact spec-invariance at temperature 0,
+long-running soak.
 
 ## Benchmarks (gfx1100, verified)
 
 Qwen4-35B-A3B `UD-Q4_K_M` (dense `int8`, experts `iq4_xs/q5_k`), loop `T=2`,
 `kv=fp8`, greedy (`temperature=0`), 300 generated tokens, one fixed prompt:
 
-| Config | Context / VRAM | Baseline (`--drafter none`) | Native MTP (`--drafter mtp --draft-tokens 3`) |
-|---|---|---:|---:|
-| All experts resident | 16k / `--vram-budget auto` | 60.8 tok/s | **92.7 tok/s** |
-| 232/256 experts resident | 512k / `--vram-budget 21gb` | 57.8 tok/s | **88.0 tok/s** |
+| Context / VRAM | Baseline (`--drafter none`) | Native MTP (`--drafter mtp --draft-tokens 3`) |
+|---|---:|---:|
+| 16k, all experts resident (`--vram-budget auto`) | 60.8 tok/s | 92.7 tok/s |
+| 36k prompt, 232/256 experts (`--vram-budget 21gb`) | 52.1 tok/s | 74.6 tok/s |
+| 512k cap, short prompt, 232/256 experts | 57.8 tok/s | 88.0 tok/s |
 
-Spec acceptance is content-dependent (about 1.6-1.75 accepted drafts per round with three
-draft tokens in these runs). `temperature>0` spec decode measured 91.9 tok/s in the
-all-resident configuration.
+Spec acceptance is content-dependent. Beyond 32k prompt tokens the MTP window is what
+keeps acceptance from collapsing.
+
+**Prefill** is the weak side: about **1.4–1.6k tok/s** here. Strata reports roughly
+2.8–3.5k tok/s on the same card, but that is a different quant (`IQ3_XXS`) and config, so
+treat it as an order-of-magnitude reference only (roughly 2–3× gap). Decode is close to
+the reference in day-to-day chat.
 
 These are single-machine numbers on one RX 7900 XTX; treat them as directional.
 
@@ -97,7 +112,9 @@ These are single-machine numbers on one RX 7900 XTX; treat them as directional.
 - The AMD matrix path is a wave32 WMMA layer (`mma.cuh`), used by MoE, GDN and GQA
   prefill. Code that was CUDA-layout `mma.sync` (m16n8k16) is either re-laid out for the
   AMD 16x16x16 WMMA or routed to a software/scalar fallback.
-- Backend-specific code is gated with `SEPPIA_HIP_BACKEND`; the CUDA path is unchanged.
+- Backend-specific code is gated with `SEPPIA_HIP_BACKEND`; CUDA sources were reorganized
+  into `core/cuda`, `engine/cuda`, etc. CUDA behaviour is intended unchanged but was not
+  re-verified.
 - `--vram-budget` controls how many experts stay in VRAM; the remainder park in pinned
   host RAM. Spec decode benefits strongly from keeping experts resident.
 

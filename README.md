@@ -24,8 +24,9 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > **Fork notice — AMD HIP/ROCm port (experimental):** this fork adds an **AMD HIP/ROCm**
 > backend for **RDNA3** (`gfx1100`, e.g. RX 7900 XTX), verified end to end on ROCm 7.2.4.
 > **RDNA4** (`gfx1200`/`gfx1201`) is planned and not yet validated. On `gfx1100`, 512k
-> context and loop T=2 run; native MTP speculative decode reaches ~88 tok/s at 512k vs
-> ~58 tok/s plain (see [docs/HIP.md](docs/HIP.md)). Not ported on HIP: Inkling-2, SealKV,
+> context and loop T=2 run; native MTP speculative decode reaches ~93 tok/s on short
+> contexts vs ~61 plain, and ~75 tok/s at a 36k prompt vs ~52 (see [docs/HIP.md](docs/HIP.md)).
+> Not ported on HIP: Inkling-2, SealKV,
 > non-MTP drafters, GPU vision, and IQ1/IQ2/IQ3 quantization (`q3_k` included). Upstream
 > Seppia is CUDA-only. This fork is not affiliated with or endorsed by Sfumato AI.
 
@@ -36,6 +37,65 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 <p align="center">
   <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="320">
 </p>
+
+## HIP/ROCm fork — status & handoff
+
+This fork is a **finished experiment, not an actively maintained project**. It is published
+as-is as a handoff: take it, fork it, or read it — no further development is planned here.
+
+**Done** (verified end to end on RDNA3 `gfx1100`, RX 7900 XTX 24 GiB, ROCm 7.2.4):
+
+- HIP/ROCm backend behind `SEPPIA_ENABLE_HIP` (`cmake --preset gfx1100`).
+- Kernel mirrors (`common/norm/rope/head/control/dense/attn/moe/gdn` + hipBLASLt).
+- Qwen4 host layer + kernels + `nn` layer + engine glue.
+- **512k context** and looped attention **T=2**.
+- **Native MTP** speculative decode (narrow verify on the decode path) plus the upstream
+  **#102 `MtpWindow`** port so drafting keeps working beyond 32k context.
+- KV `fp8`/`bf16`, `--kv-grow`, `--kv-disk`, `--vram-budget` expert parking.
+
+**Not done / not planned** (these fail loud if selected):
+
+| Area | State |
+|---|---|
+| IQ1/IQ2/IQ3 quant (incl. `iq3_xxs`; `q3_k`) | not supported — rejected at load |
+| Tensor-core dense/attention perf (A2-level) | software/scalar fallbacks |
+| `suffix` / `dflash2` / `dspark` drafters | not ported (native MTP only) |
+| SealKV (`seal2/3/4`) | not ported — use `kv=fp8`/`bf16` |
+| GPU vision tower | not ported — use `--no-vision` |
+| CI | intentionally none — run the commands below by hand |
+
+**Tests** (on the GPU box):
+
+```bash
+cmake --workflow --preset cpu-tests                 # host-only unit tests
+ctest --test-dir build/gfx1100 -R qwen4_mtp_window  # MTP window unit test
+ctest --test-dir build/gfx1100 -L l0                # L0 GPU kernel tests
+```
+
+Not covered: CUDA re-verification (no CUDA box), RDNA4, bit-exact spec-invariance at
+`temperature=0`, long-running soak.
+
+**Benchmarks** (gfx1100, one RX 7900 XTX, greedy, 300 generated tokens — directional):
+
+| Context / VRAM | Baseline (`--drafter none`) | Native MTP (`--drafter mtp --draft-tokens 3`) |
+|---|---:|---:|
+| 16k, all experts resident (`--vram-budget auto`) | 60.8 tok/s | 92.7 tok/s |
+| 36k prompt, 232/256 experts (`--vram-budget 21gb`) | 52.1 tok/s | 74.6 tok/s |
+| 512k cap, short prompt, 232/256 experts | 57.8 tok/s | 88.0 tok/s |
+
+Spec acceptance is content-dependent; beyond 32k prompt tokens the MTP window is what
+keeps it from collapsing (without it, acceptance at 36k was 0).
+
+**Prefill** is the weak side: about 1.4–1.6k tok/s here. Strata reports ~2.8–3.5k tok/s on
+the same card, but that is a different quant (`IQ3_XXS`) and config — treat it as an
+order-of-magnitude reference only (roughly 2–3× gap). Decode, by contrast, is close to the
+reference for day-to-day chat.
+
+**Build & run** and the full ported/limitations matrix: [docs/HIP.md](docs/HIP.md).
+
+**License & authorship:** BUSL-1.1 (inherited from upstream; converts to Apache-2.0 after
+the Change Date). Not affiliated with or endorsed by Sfumato AI; the upstream CLA and
+commercial-license contacts apply to upstream only.
 
 ## About
 
