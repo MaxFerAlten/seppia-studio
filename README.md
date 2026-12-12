@@ -23,7 +23,8 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > [!NOTE]
 > **Fork notice — AMD HIP/ROCm port (experimental):** this fork adds an **AMD HIP/ROCm**
 > backend for **RDNA3** (`gfx1100`, e.g. RX 7900 XTX), verified end to end on ROCm 7.2.4.
-> **RDNA4** (`gfx1200`/`gfx1201`) is planned and not yet validated. On `gfx1100`, 512k
+> **RDNA4** (`gfx1200`/`gfx1201`) is nominally supported by the arch-generic backend but
+> untested (no hardware). On `gfx1100`, 512k
 > context and loop T=2 run; native MTP speculative decode reaches ~93 tok/s on short
 > contexts vs ~61 plain, and ~75 tok/s at a 36k prompt vs ~52 (see [docs/HIP.md](docs/HIP.md)).
 > Not ported on HIP: Inkling-2, SealKV,

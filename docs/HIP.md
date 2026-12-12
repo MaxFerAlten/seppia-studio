@@ -12,9 +12,10 @@ behaviour is intended to be unchanged but was **not re-verified** in this fork.
 
 - **RDNA3 `gfx1100`** (e.g. Radeon RX 7900 XTX, 24 GiB): built and run end to end.
 - ROCm 7.2.4 (`ROCM_PATH=/opt/rocm`), `hipBLASLt` for the dense GEMMs.
-- **RDNA4** (`gfx1200`/`gfx1201`): planned, **not validated**. The AMD WMMA helpers in
-  `src/kernels/common_hip/mma.cuh` must be re-verified there before being trusted; there
-  is no `gfx1200` CMake preset yet.
+- **RDNA4** (`gfx1200`/`gfx1201`): the backend is arch-generic and nominally supports
+  these targets, but it is **untested** (no RDNA4 hardware on hand) and there is no
+  `gfx1200` CMake preset. The AMD WMMA helpers in `src/kernels/common_hip/mma.cuh` must
+  be re-verified there before being trusted.
 
 ## What is ported
 
