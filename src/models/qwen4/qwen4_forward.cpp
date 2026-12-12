@@ -1884,18 +1884,55 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
 
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
-    for (int il = 0; il < model_.num_layers; ++il) {
-        if (il == ple_layer) {
-            if (ple_layer > 0) stage_ple_from_history(tokens);
-            state_->ple_ready_event.wait(stream_.get());
+#ifdef SEPPIA_HIP_BACKEND
+    if (loop_active_) {
+        loop_flag_host_.assign(static_cast<std::size_t>(n), 0.0f);
+        loop_sticky_.update(tokens.data(), n, pos0, loop_flag_host_.data());
+        HIP_CHECK(hipMemcpy(state_->loop_flag_dev, loop_flag_host_.data(),
+                            static_cast<std::size_t>(n) * sizeof(float), hipMemcpyHostToDevice));
+    }
+#endif
+    const auto run_span = [&](int lo, int hi, int pass) {
+        for (int il = lo; il < hi; ++il) {
+            if (il == ple_layer) {
+                if (ple_layer > 0) stage_ple_from_history(tokens);
+                state_->ple_ready_event.wait(stream_.get());
+            }
+            run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                      next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr,
+                      nullptr, true, false, false, record_taps ? taps.data : nullptr, pass);
+            if (state_->has_ple && il == ple_layer) {
+                state_->ple_consumed_event.record(stream_.get());
+                state_->ple_dev_in_use = true;
+            }
         }
-        run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
-                  next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr, nullptr,
-                  true, false, false, record_taps ? taps.data : nullptr);
-        if (state_->has_ple && il == ple_layer) {
-            state_->ple_consumed_event.record(stream_.get());
-            state_->ple_dev_in_use = true;
+    };
+    if (!loop_active_) {
+        run_span(0, model_.num_layers, 0);
+    } else {
+        const int cf = loop_adapter_.core_begin();
+        const int ce = loop_adapter_.core_end();
+        run_span(0, cf, 0);
+        kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_anchor, n * hc_dim, c.stream);
+        run_span(cf, ce, 0);
+        kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, n * hc_dim, c.stream);
+        for (int p = 1; p < cfg_.loop_passes; ++p) {
+            kernels::loop::cvt_f32_to_bf16(state_->loop_anchor, hc_state.data, n * hc_dim,
+                                           c.stream);
+            // Fusion caches point at the previous pass's end boundary; after the
+            // anchor restore they no longer match h, so recompute from scratch.
+            hc_norm_valid = false;
+            hc_q8_valid = false;
+            for (int il = cf; il < ce; ++il) {
+                loop_mixer_step(il, c, hc_state);
+                run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                          next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr,
+                          nullptr, true, false, false, record_taps ? taps.data : nullptr, p);
+            }
+            kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, n * hc_dim,
+                                           c.stream);
         }
+        run_span(ce, model_.num_layers, 0);
     }
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
