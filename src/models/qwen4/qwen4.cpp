@@ -549,18 +549,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int loop_passes) {
 
     // Loop checkpoints: one anchor + one m_prev buffer (single per pass, matching
     // the authoritative q4_engine.cu call sites) + sticky flags. Gated on T>1 so
-    // the T==1 build allocates nothing here; prefill chunking bounds the row count.
+    // the T==1 build allocates nothing here. Row count covers decode (m <=
+    // k_max_decode_m) and the widest prefill chunk; the flag buffer matches so a
+    // full-chunk sticky H2D never overruns.
     if (loop_passes > 1) {
         const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
         const std::size_t row_elems =
             static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(model_.hidden);
         const int prev_tokens = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
-        const std::size_t buf_b = static_cast<std::size_t>(prev_tokens) * row_elems * sizeof(float);
+        const std::size_t loop_rows =
+            static_cast<std::size_t>(std::max(static_cast<int>(k_max_decode_m), prev_tokens));
+        const std::size_t buf_b = loop_rows * row_elems * sizeof(float);
         Bump b = Bump::measure();
         const std::size_t anchor_off = model::bump_offset(b, buf_b, k_align_bytes);
         const std::size_t mprev_off = model::bump_offset(b, buf_b, k_align_bytes);
         const std::size_t flag_off =
-            model::bump_offset(b, k_max_decode_m * sizeof(float), k_align_bytes);
+            model::bump_offset(b, loop_rows * sizeof(float), k_align_bytes);
         state_->m_prev_arena.resize(b.used_bytes(k_align_bytes));
         state_->loop_anchor = reinterpret_cast<float*>(state_->m_prev_arena.at(anchor_off));
         state_->loop_mprev = reinterpret_cast<float*>(state_->m_prev_arena.at(mprev_off));
