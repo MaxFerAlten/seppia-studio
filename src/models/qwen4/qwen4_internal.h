@@ -16,6 +16,8 @@ namespace cuda = hip;
 #include "kernels/dense_hip/dense.h"
 #include "kernels/gdn_hip/gdn.h"
 #include "kernels/head_hip/head.h"
+#include "kernels/loop_hip/loop_lora.h"
+#include "kernels/loop_hip/loop_mixer.h"
 #include "kernels/moe_hip/cache.h"
 #include "kernels/moe_hip/moe.h"
 #else
@@ -34,6 +36,7 @@ namespace cuda = hip;
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/loop_adapter.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/qwen4_kernels.h"
 #include "models/qwen4/vision.h"
@@ -277,11 +280,16 @@ struct State {
     std::vector<float*> gdn_conv;
     std::vector<float*> gdn_rec;
 
-    // Previous-pass stream state for the loop core layers [tokens, hc*hidden]
-    // fp32, indexed by layer-k_core_first. Allocated only when loop_passes > 1;
-    // prefill chunking bounds the row count so this stays at chunk*token size.
+    // Loop checkpoints, fp32 [rows, hc*hidden]: anchor = h right after the
+    // prelude (restored at the start of every extra pass), mprev = h at the end
+    // of the previous core pass (mixer input). One pair per pass — the
+    // authoritative q4_engine.cu call sites keep a single anchor/mprev, not
+    // per-layer state. Allocated only when loop_passes > 1; prefill chunking
+    // bounds the row count.
     cuda::Arena m_prev_arena;
-    std::vector<float*> m_prev;
+    float* loop_anchor = nullptr;
+    float* loop_mprev = nullptr;
+    float* loop_flag_dev = nullptr;  // sticky flags [k_max_decode_m]
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
@@ -533,12 +541,26 @@ class Qwen4Runtime final : public ModelRuntime {
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
                                             bool sparse_qsa) const;
+    struct LoopLoraSel {
+        const float* a = nullptr;
+        const float* b = nullptr;
+        int in_dim = 0;
+        int out_dim = 0;
+        int rank = 0;
+        const float* flag = nullptr;
+        float cd = 1.0f;
+        bool active() const noexcept { return a != nullptr && b != nullptr; }
+    };
+    LoopLoraSel loop_select(int pass, int layer_idx, bool mlp) const;
+    void loop_mixer_step(int il, nn::Ctx& c, nn::Tensor<__nv_bfloat16> hc_state) const;
+
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                              bool& next_hc_q8_ready, bool is_prefill,
-                             nn::Tensor<__nv_bfloat16> mlp_out = {}) const;
+                             nn::Tensor<__nv_bfloat16> mlp_out = {},
+                             const LoopLoraSel* mlp_loop = nullptr) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
@@ -573,6 +595,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                          bool need_dflash_taps, const uint16_t* decode_taps_dev);
     void rollback_recurrent_to(int accepted_idx);
     void seal_step_all_layers(int m, Stream stream) const;
+    void load_loop_adapter();
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -588,6 +611,22 @@ class Qwen4Runtime final : public ModelRuntime {
     model::GraphCache<GraphKey, std::monostate, 32> graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
+
+    struct LoopDevice {
+        cuda::Arena arena;
+        std::vector<std::array<const float*, 4>> mixers;
+        std::vector<std::array<const float*, 2>> core_lora;
+        std::vector<std::array<const float*, 2>> coda_lora;
+        const float* cd_omega = nullptr;
+        std::size_t bytes = 0;
+    };
+    LoopAdapter loop_adapter_;
+    LoopDevice loop_dev_;
+    bool loop_active_ = false;
+#ifdef SEPPIA_HIP_BACKEND
+    kernels::loop::StickyCloseGate loop_sticky_;
+#endif
+    std::vector<float> loop_flag_host_;
 };
 
 }  // namespace seppia::models::qwen4

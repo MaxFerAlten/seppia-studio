@@ -163,6 +163,44 @@ void test_validation_and_resolve() {
         SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
     }
     {
+        const Options ok;
+        validate_options(ok);
+        SEPPIA_TEST_EQ(ok.loop_passes, 1);
+        SEPPIA_TEST_EQ(ok.loop_coda, std::string("universal"));
+        SEPPIA_TEST_CHECK(!ok.loop_adapter_path.has_value());
+    }
+    {
+        Options bad;
+        bad.loop_passes = 0;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.loop_passes = 2;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.loop_adapter_path = "/nonexistent/sepia-loop-test.safetensors";
+        bad.loop_passes = 2;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        Options bad;
+        bad.loop_coda = "bogus";
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+    {
+        const std::filesystem::path tmp =
+            std::filesystem::temp_directory_path() / "sepia_loop_flags_test.safetensors";
+        { std::ofstream ofs(tmp, std::ios::binary); ofs << "x"; }
+        Options ok;
+        ok.loop_adapter_path = tmp;
+        ok.loop_passes = 2;
+        validate_options(ok);
+        std::filesystem::remove(tmp);
+    }
+    {
         Options bad;
         bad.drafter.min_confidence = 1.5f;
         SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
@@ -1001,6 +1039,28 @@ void test_cli_flag_fixes_and_subcommands() {
     SEPPIA_TEST_THROWS(
         (void)run_warmup({"seppia", "model", "--kv-disk", "off", "--kv-disk-budget", "32gb"}),
         std::invalid_argument);
+    {
+        const std::filesystem::path tmp =
+            std::filesystem::temp_directory_path() / "sepia_loop_cli_test.safetensors";
+        { std::ofstream ofs(tmp, std::ios::binary); ofs << "x"; }
+        const std::string tmp_s = tmp.string();
+        const Options opt =
+            run_warmup({"seppia", "model", "--loop-adapter", tmp_s.c_str(), "--loop-passes", "2",
+                        "--loop-coda", "compact"});
+        SEPPIA_TEST_CHECK(opt.loop_adapter_path.has_value());
+        SEPPIA_TEST_EQ(opt.loop_adapter_path->string(), tmp_s);
+        SEPPIA_TEST_EQ(opt.loop_passes, 2);
+        SEPPIA_TEST_EQ(opt.loop_coda, std::string("compact"));
+        std::filesystem::remove(tmp);
+    }
+    SEPPIA_TEST_THROWS((void)run_warmup({"seppia", "model", "--loop-passes", "0"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)run_warmup({"seppia", "model", "--loop-passes", "abc"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)run_warmup({"seppia", "model", "--loop-coda", "bogus"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)run_warmup({"seppia", "model", "--loop-passes", "2"}),
+                       std::invalid_argument);
 }
 
 int main() {

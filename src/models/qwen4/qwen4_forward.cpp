@@ -1260,7 +1260,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                        const float* next_norm_w,
                                        nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                                        bool& next_hc_q8_ready, bool is_prefill,
-                                       nn::Tensor<__nv_bfloat16> mlp_out) const {
+                                       nn::Tensor<__nv_bfloat16> mlp_out,
+                                       const LoopLoraSel* mlp_loop) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -1424,6 +1425,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     moe_acc.data, nullptr, shared_out.data, shared_gate.data, nullptr, 0, 0,
                     mlp.data, tokens, hidden, c.stream);
             }
+            if (mlp_loop != nullptr && !c.is_measuring()) {
+                auto x_f = c.alloc<float>(tokens, mlp_loop->in_dim);
+                auto y_f = c.alloc<float>(tokens, mlp_loop->out_dim);
+                auto lws = c.alloc<float>(tokens, mlp_loop->rank);
+                kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tokens * mlp_loop->in_dim,
+                                               c.stream);
+                kernels::loop::cvt_bf16_to_f32(mlp.data, y_f.data, tokens * mlp_loop->out_dim,
+                                               c.stream);
+                kernels::loop::lora_delta(x_f.data, mlp_loop->a, mlp_loop->b, y_f.data, tokens,
+                                          mlp_loop->in_dim, mlp_loop->out_dim, mlp_loop->rank,
+                                          mlp_loop->flag, mlp_loop->cd, lws.data, c.stream);
+                kernels::loop::cvt_f32_to_bf16(y_f.data, mlp.data, tokens * mlp_loop->out_dim,
+                                               c.stream);
+            }
             next_hc_q8_ready = kernels_q4::residual_inject_norm(
                 hc_state.data, mlp.data, inject_w, next_norm_w, hc_norm_out.data, tokens, hidden,
                 hc_count, model_.rms_norm_eps, c.stream, emit_q8 ? q8.qs : nullptr,
@@ -1503,6 +1518,21 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                 : run_gdn_layer(c, lw,
                                 gdn_state_slot(layer_idx, pass, state_->num_gdn, full_iv), x,
                                 x_q8_ready, is_prefill, record_snapshots);
+        const LoopLoraSel attn_sel = loop_select(pass, layer_idx, false);
+        if (attn_sel.active() && !c.is_measuring()) {
+            const int tk = hc_state.rows;
+            auto x_f = c.alloc<float>(tk, attn_sel.in_dim);
+            auto y_f = c.alloc<float>(tk, attn_sel.out_dim);
+            auto lws = c.alloc<float>(tk, attn_sel.rank);
+            kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tk * attn_sel.in_dim, c.stream);
+            kernels::loop::cvt_bf16_to_f32(attn_out.data, y_f.data, tk * attn_sel.out_dim,
+                                           c.stream);
+            kernels::loop::lora_delta(x_f.data, attn_sel.a, attn_sel.b, y_f.data, tk,
+                                      attn_sel.in_dim, attn_sel.out_dim, attn_sel.rank,
+                                      attn_sel.flag, attn_sel.cd, lws.data, c.stream);
+            kernels::loop::cvt_f32_to_bf16(y_f.data, attn_out.data, tk * attn_sel.out_dim,
+                                           c.stream);
+        }
         hc_q8_valid = false;
         if (!c.is_measuring()) {
             const bool emit_mlp_q8 = !is_prefill && hc_down_is_dp4a(lw.hc_mlp, tokens);
@@ -1524,13 +1554,14 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         bool x_q8_ready = false;
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
                             nullptr, 0, -1, x_q8_ready);
-        // Materialized MoE MLP output; the loop phase will add its LoRA delta here
-        // before the residual inject (no delta today).
+        // Materialized MoE MLP output; loop deltas are applied on the un-fused
+        // seam inside run_moe_and_combine.
         auto mlp_out = c.alloc<__nv_bfloat16>(tokens, hidden);
         bool next_q8 = false;
+        const LoopLoraSel mlp_sel = loop_select(pass, layer_idx, true);
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
-                            next_q8, is_prefill, mlp_out);
+                            next_q8, is_prefill, mlp_out, mlp_sel.active() ? &mlp_sel : nullptr);
         hc_norm_valid = (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }
@@ -1556,6 +1587,64 @@ void Qwen4Runtime::seal_step_all_layers(int m, Stream stream) const {
         .head_dim = model_.head_dim,
     };
     kernels::attn::gqa_seal_step(st, stream);
+}
+
+Qwen4Runtime::LoopLoraSel Qwen4Runtime::loop_select(int pass, int layer_idx, bool mlp) const {
+    LoopLoraSel sel;
+    if (!loop_active_) return sel;
+    const int cf = loop_adapter_.core_begin();
+    const int ce = loop_adapter_.core_end();
+    const int cl = ce - cf;
+    const int kind = mlp ? 1 : 0;
+    if (pass >= 1 && layer_idx >= cf && layer_idx < ce) {
+        const LoopLora* const l = loop_adapter_.core_lora(pass, layer_idx, mlp);
+        if (l == nullptr || l->a.empty()) return sel;
+        const std::size_t idx =
+            (static_cast<std::size_t>(pass - 1) * static_cast<std::size_t>(cl) +
+             static_cast<std::size_t>(layer_idx - cf)) *
+                2 +
+            static_cast<std::size_t>(kind);
+        if (idx >= loop_dev_.core_lora.size()) return sel;
+        sel.a = loop_dev_.core_lora[idx][0];
+        sel.b = loop_dev_.core_lora[idx][1];
+        sel.in_dim = l->in_dim;
+        sel.out_dim = l->out_dim;
+        sel.rank = l->rank;
+        return sel;
+    }
+    if (pass == 0 && layer_idx >= ce && layer_idx < loop_adapter_.coda_end()) {
+        const LoopLora* const l = loop_adapter_.coda_lora(layer_idx, mlp);
+        if (l == nullptr || l->a.empty()) return sel;
+        const std::size_t idx =
+            static_cast<std::size_t>(layer_idx - loop_adapter_.coda_begin()) * 2 +
+            static_cast<std::size_t>(kind);
+        if (idx >= loop_dev_.coda_lora.size()) return sel;
+        sel.a = loop_dev_.coda_lora[idx][0];
+        sel.b = loop_dev_.coda_lora[idx][1];
+        sel.in_dim = l->in_dim;
+        sel.out_dim = l->out_dim;
+        sel.rank = l->rank;
+        sel.flag = state_->loop_flag_dev;
+        sel.cd = loop_adapter_.cd_omega()[static_cast<std::size_t>(layer_idx - ce)];
+        return sel;
+    }
+    return sel;
+}
+
+void Qwen4Runtime::loop_mixer_step(int il, nn::Ctx& c,
+                                   nn::Tensor<__nv_bfloat16> hc_state) const {
+    const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+    const int hd = hc_count * model_.hidden;
+    const int rank = loop_adapter_.mixer_rank();
+    const int tokens = hc_state.rows;
+    const auto& dev = loop_dev_.mixers[static_cast<std::size_t>(il - loop_adapter_.core_begin())];
+    auto h_f32 = c.alloc<float>(tokens, hd);
+    auto ws = c.alloc<float>(tokens, hd + rank);
+    kernels::loop::cvt_bf16_to_f32(hc_state.data, h_f32.data, tokens * hd, c.stream);
+    kernels::loop::cross_pass_mixer(h_f32.data, state_->loop_mprev, dev[0], dev[1], dev[2], dev[3],
+                                    tokens, hd, rank, kernels::loop::kMixerEps, ws.data,
+                                    c.stream);
+    kernels::loop::cvt_f32_to_bf16(h_f32.data, hc_state.data, tokens * hd, c.stream);
 }
 
 void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
@@ -1585,11 +1674,38 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
     auto hc_norm = c.alloc<__nv_bfloat16>(m, hc_dim);
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
-    for (int il = 0; il < model_.num_layers; ++il) {
-        run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
-                  next_layer_norm_w(il, model_.num_layers, true),
-                  next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0, state_->dev_pos,
-                  nullptr, false, sparse_qsa, record_snapshots, state_->dev_taps);
+    const auto run_span = [&](int lo, int hi, int pass) {
+        for (int il = lo; il < hi; ++il) {
+            run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                      next_layer_norm_w(il, model_.num_layers, true),
+                      next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0, state_->dev_pos,
+                      nullptr, false, sparse_qsa, record_snapshots, state_->dev_taps, pass);
+        }
+    };
+    if (!loop_active_) {
+        run_span(0, model_.num_layers, 0);
+    } else {
+        const int cf = loop_adapter_.core_begin();
+        const int ce = loop_adapter_.core_end();
+        run_span(0, cf, 0);
+        kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_anchor, m * hc_dim, c.stream);
+        run_span(cf, ce, 0);
+        kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, m * hc_dim, c.stream);
+        for (int p = 1; p < cfg_.loop_passes; ++p) {
+            kernels::loop::cvt_f32_to_bf16(state_->loop_anchor, hc_state.data, m * hc_dim,
+                                           c.stream);
+            for (int il = cf; il < ce; ++il) {
+                loop_mixer_step(il, c, hc_state);
+                run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                          next_layer_norm_w(il, model_.num_layers, true),
+                          next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0,
+                          state_->dev_pos, nullptr, false, sparse_qsa, record_snapshots,
+                          state_->dev_taps, p);
+            }
+            kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, m * hc_dim,
+                                           c.stream);
+        }
+        run_span(ce, model_.num_layers, 0);
     }
     if (!c.is_measuring()) {
         seal_step_all_layers(m, c.stream);
@@ -1613,6 +1729,15 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
                                             static_cast<std::size_t>(m));
     stage_embed_if_host(tok_span);
+#ifdef SEPPIA_HIP_BACKEND
+    if (loop_active_) {
+        loop_flag_host_.assign(static_cast<std::size_t>(m), 0.0f);
+        loop_sticky_.update(state_->last_set_tokens.data(), m, state_->cur_pos,
+                            loop_flag_host_.data());
+        HIP_CHECK(hipMemcpy(state_->loop_flag_dev, loop_flag_host_.data(),
+                            static_cast<std::size_t>(m) * sizeof(float), hipMemcpyHostToDevice));
+    }
+#endif
     if (state_->has_ple) {
         stage_ple_from_history(tok_span);
         state_->ple_ready_event.wait(stream_.get());

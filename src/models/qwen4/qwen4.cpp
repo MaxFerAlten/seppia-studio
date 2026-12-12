@@ -213,6 +213,14 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
+    load_loop_adapter();
+    loop_active_ = loop_adapter_.loaded() && cfg_.loop_passes > 1;
+    if (cfg_.loop_passes > 1) {
+        graphs_enabled_ = false;
+        perf::state().note("loop_graphs_off",
+                           "T>1 runs without graphs (capture risk); re-enable after parity");
+    }
+
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     auto& ps = perf::state();
     ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
@@ -227,6 +235,114 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     if (weights_->exl3_mtp_disabled) {
         ps.note("exl3_no_mtp", "EXL3 MTP .trellis weights are not loaded; MTP drafter inactive");
     }
+}
+
+void Qwen4Runtime::load_loop_adapter() {
+    if (!cfg_.loop_adapter_path.has_value()) return;
+    const LoopProfile profile =
+        cfg_.loop_coda_profile == "compact" ? LoopProfile::compact : LoopProfile::universal;
+    const LoopLoadReport report = loop_adapter_.load(*cfg_.loop_adapter_path, profile);
+    SEPPIA_CHECK(report.ok, "qwen4: loop adapter load failed: " + report.error);
+    const int hc = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+    SEPPIA_CHECK(loop_adapter_.stream_dim() == model_.hidden,
+                 "qwen4: loop adapter stream_dim " + std::to_string(loop_adapter_.stream_dim()) +
+                     " != model hidden " + std::to_string(model_.hidden));
+    SEPPIA_CHECK(loop_adapter_.hc() == hc,
+                 "qwen4: loop adapter hc " + std::to_string(loop_adapter_.hc()) +
+                     " != model hc_count " + std::to_string(hc));
+    const int passes_available = loop_adapter_.passes();
+    SEPPIA_CHECK(cfg_.loop_passes <= passes_available + 1,
+                 "qwen4: loop_passes " + std::to_string(cfg_.loop_passes) +
+                     " exceeds adapter pass sets (max " + std::to_string(passes_available + 1) +
+                     ")");
+    if (cfg_.loop_passes <= 1) {
+        log::info("qwen4: loop adapter loaded (T=1 bypass, no device upload): " + report.summary());
+        return;
+    }
+
+    const int core_first = loop_adapter_.core_begin();
+    const int core_len = loop_adapter_.core_end() - core_first;
+    const int coda_first = loop_adapter_.coda_begin();
+    const int coda_len = loop_adapter_.coda_end() - coda_first;
+    const int passes_used = cfg_.loop_passes - 1;
+    std::size_t bytes = 0;
+    for (int p = 1; p <= passes_used; ++p) {
+        for (int il = core_first; il < core_first + core_len; ++il) {
+            for (int mlp = 0; mlp < 2; ++mlp) {
+                const LoopLora* const l = loop_adapter_.core_lora(p, il, mlp != 0);
+                if (l != nullptr) bytes += (l->a.size() + l->b.size()) * sizeof(float);
+            }
+        }
+    }
+    for (int il = coda_first; il < coda_first + coda_len; ++il) {
+        for (int mlp = 0; mlp < 2; ++mlp) {
+            const LoopLora* const l = loop_adapter_.coda_lora(il, mlp != 0);
+            if (l != nullptr) bytes += (l->a.size() + l->b.size()) * sizeof(float);
+        }
+    }
+    for (int il = core_first; il < core_first + core_len; ++il) {
+        const LoopMixer* const m = loop_adapter_.mixer(il);
+        if (m != nullptr) {
+            bytes += (m->norm.size() + m->gate.size() + m->mix_a.size() + m->mix_b.size()) *
+                     sizeof(float);
+        }
+    }
+    bytes += loop_adapter_.cd_omega().size() * sizeof(float);
+
+    loop_dev_.arena.resize(math::align_up(bytes, 256));
+    std::size_t off = 0;
+    auto put = [&](const std::vector<float>& src) -> float* {
+        if (src.empty()) return nullptr;
+        void* const dst = loop_dev_.arena.at(off);
+        const std::size_t n = src.size() * sizeof(float);
+#ifdef SEPPIA_HIP_BACKEND
+        HIP_CHECK(hipMemcpy(dst, src.data(), n, hipMemcpyHostToDevice));
+#else
+        CUDA_CHECK(cudaMemcpy(dst, src.data(), n, cudaMemcpyHostToDevice));
+#endif
+        off = math::align_up(off + n, 256);
+        return reinterpret_cast<float*>(dst);
+    };
+    loop_dev_.mixers.assign(static_cast<std::size_t>(core_len),
+                            std::array<const float*, 4>{nullptr, nullptr, nullptr, nullptr});
+    for (int il = core_first; il < core_first + core_len; ++il) {
+        const LoopMixer* const m = loop_adapter_.mixer(il);
+        if (m == nullptr) continue;
+        loop_dev_.mixers[static_cast<std::size_t>(il - core_first)] = {
+            put(m->norm), put(m->gate), put(m->mix_a), put(m->mix_b)};
+    }
+    loop_dev_.core_lora.assign(
+        static_cast<std::size_t>(passes_used) * static_cast<std::size_t>(core_len) * 2,
+        std::array<const float*, 2>{nullptr, nullptr});
+    for (int p = 1; p <= passes_used; ++p) {
+        for (int il = core_first; il < core_first + core_len; ++il) {
+            for (int mlp = 0; mlp < 2; ++mlp) {
+                const LoopLora* const l = loop_adapter_.core_lora(p, il, mlp != 0);
+                if (l == nullptr) continue;
+                const std::size_t idx =
+                    (static_cast<std::size_t>(p - 1) * static_cast<std::size_t>(core_len) +
+                     static_cast<std::size_t>(il - core_first)) *
+                        2 +
+                    static_cast<std::size_t>(mlp);
+                loop_dev_.core_lora[idx] = {put(l->a), put(l->b)};
+            }
+        }
+    }
+    loop_dev_.coda_lora.assign(static_cast<std::size_t>(coda_len) * 2,
+                               std::array<const float*, 2>{nullptr, nullptr});
+    for (int il = coda_first; il < coda_first + coda_len; ++il) {
+        for (int mlp = 0; mlp < 2; ++mlp) {
+            const LoopLora* const l = loop_adapter_.coda_lora(il, mlp != 0);
+            if (l == nullptr) continue;
+            const std::size_t idx =
+                static_cast<std::size_t>(il - coda_first) * 2 + static_cast<std::size_t>(mlp);
+            loop_dev_.coda_lora[idx] = {put(l->a), put(l->b)};
+        }
+    }
+    loop_dev_.cd_omega = put(loop_adapter_.cd_omega());
+    loop_dev_.bytes = off;
+    log::info("qwen4: loop adapter loaded: " + report.summary() + " device_bytes=" +
+              std::to_string(off));
 }
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
@@ -431,8 +547,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int loop_passes) {
         }
     }
 
-    // Loop previous-pass stream buffers (core layers only). Gated on T>1 so the
-    // T==1 build allocates nothing here; prefill chunking bounds the row count.
+    // Loop checkpoints: one anchor + one m_prev buffer (single per pass, matching
+    // the authoritative q4_engine.cu call sites) + sticky flags. Gated on T>1 so
+    // the T==1 build allocates nothing here; prefill chunking bounds the row count.
     if (loop_passes > 1) {
         const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
         const std::size_t row_elems =
@@ -440,16 +557,14 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int loop_passes) {
         const int prev_tokens = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
         const std::size_t buf_b = static_cast<std::size_t>(prev_tokens) * row_elems * sizeof(float);
         Bump b = Bump::measure();
-        std::vector<std::size_t> m_off(static_cast<std::size_t>(k_core_layers));
-        for (int l = 0; l < k_core_layers; ++l) {
-            m_off[static_cast<std::size_t>(l)] = model::bump_offset(b, buf_b, k_align_bytes);
-        }
+        const std::size_t anchor_off = model::bump_offset(b, buf_b, k_align_bytes);
+        const std::size_t mprev_off = model::bump_offset(b, buf_b, k_align_bytes);
+        const std::size_t flag_off =
+            model::bump_offset(b, k_max_decode_m * sizeof(float), k_align_bytes);
         state_->m_prev_arena.resize(b.used_bytes(k_align_bytes));
-        state_->m_prev.resize(static_cast<std::size_t>(k_core_layers));
-        for (int l = 0; l < k_core_layers; ++l) {
-            state_->m_prev[static_cast<std::size_t>(l)] =
-                reinterpret_cast<float*>(state_->m_prev_arena.at(m_off[static_cast<std::size_t>(l)]));
-        }
+        state_->loop_anchor = reinterpret_cast<float*>(state_->m_prev_arena.at(anchor_off));
+        state_->loop_mprev = reinterpret_cast<float*>(state_->m_prev_arena.at(mprev_off));
+        state_->loop_flag_dev = reinterpret_cast<float*>(state_->m_prev_arena.at(flag_off));
     }
 
     if (state_->has_ple) {
@@ -929,7 +1044,7 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
 
 void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     graphs_.clear();
-    allocate_state(fitted_ctx_tokens);
+    allocate_state(fitted_ctx_tokens, cfg_.loop_passes);
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());

@@ -146,6 +146,9 @@ struct EngineFlags {
     bool no_qcache = false;
     bool no_cuda_graphs = false;
     int device = 0;
+    std::string loop_adapter;
+    int loop_passes = 1;
+    std::string loop_coda;
 };
 
 struct ServeFlags {

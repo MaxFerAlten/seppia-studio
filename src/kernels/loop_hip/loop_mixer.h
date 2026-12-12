@@ -1,5 +1,6 @@
 #pragma once
 
+#include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -38,5 +39,10 @@ void cross_pass_mixer(float* h, const float* m_prev, const float* norm, const fl
 void cross_pass_mixer_ref(const float* h, const float* m_prev, const float* norm,
                           const float* gate, const float* mix_a, const float* mix_b,
                           float* h_out, int tokens, int hidden, int rank, float eps);
+
+// Elementwise bf16 <-> fp32 staging for loop checkpoints and hook seams. Bit-level:
+// bf16->f32 is an exact bit shift; f32->bf16 rounds to nearest. n = element count.
+void cvt_bf16_to_f32(const __hip_bfloat16* in, float* out, int n, hipStream_t stream = nullptr);
+void cvt_f32_to_bf16(const float* in, __hip_bfloat16* out, int n, hipStream_t stream = nullptr);
 
 }  // namespace seppia::kernels::loop

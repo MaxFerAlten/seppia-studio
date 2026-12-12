@@ -164,6 +164,9 @@ struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    std::optional<std::filesystem::path> loop_adapter_path;
+    int loop_passes = 1;
+    std::string loop_coda = "universal";
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;

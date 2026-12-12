@@ -82,6 +82,22 @@ __global__ void mixer_add_kernel(const float* __restrict__ tmp, const float* __r
     h[static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden) + j] += gate[j] * acc;
 }
 
+__global__ void cvt_bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out,
+                                       int n) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (i >= n) return;
+    out[i] = seppia::kernels::bf16_bits_to_f32(in[i]);
+}
+
+__global__ void cvt_f32_to_bf16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out,
+                                       int n) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (i >= n) return;
+    out[i] = seppia::kernels::f32_to_bf16_bits(in[i]);
+}
+
 }  // namespace
 
 void cross_pass_mixer(float* h, const float* m_prev, const float* norm, const float* gate,
@@ -110,6 +126,20 @@ void cross_pass_mixer(float* h, const float* m_prev, const float* norm, const fl
     const dim3 add_grid(static_cast<unsigned>(math::ceil_div(hidden, k_threads)),
                         static_cast<unsigned>(tokens));
     mixer_add_kernel<<<add_grid, k_threads, 0, stream>>>(tmp, mix_b, gate, h, hidden, rank);
+    HIP_CHECK(hipGetLastError());
+}
+
+void cvt_bf16_to_f32(const __hip_bfloat16* in, float* out, int n, hipStream_t stream) {
+    if (n <= 0 || in == nullptr || out == nullptr) return;
+    cvt_bf16_to_f32_kernel<<<math::ceil_div(n, k_threads), k_threads, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(in), out, n);
+    HIP_CHECK(hipGetLastError());
+}
+
+void cvt_f32_to_bf16(const float* in, __hip_bfloat16* out, int n, hipStream_t stream) {
+    if (n <= 0 || in == nullptr || out == nullptr) return;
+    cvt_f32_to_bf16_kernel<<<math::ceil_div(n, k_threads), k_threads, 0, stream>>>(
+        in, reinterpret_cast<uint16_t*>(out), n);
     HIP_CHECK(hipGetLastError());
 }
 

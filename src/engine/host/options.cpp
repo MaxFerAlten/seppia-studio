@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -273,6 +274,20 @@ Options options_from_env(Options base) {
 void validate_options(const Options& options) {
     if (options.device_index < 0) {
         throw std::invalid_argument("device_index must be non-negative");
+    }
+    if (options.loop_passes < 1) {
+        throw std::invalid_argument("loop_passes must be >= 1");
+    }
+    if (options.loop_passes > 1 && !options.loop_adapter_path.has_value()) {
+        throw std::invalid_argument("loop_passes > 1 requires --loop-adapter PATH");
+    }
+    if (options.loop_adapter_path.has_value() &&
+        !std::filesystem::exists(*options.loop_adapter_path)) {
+        throw std::invalid_argument(
+            "loop_adapter_path does not exist: " + options.loop_adapter_path->string());
+    }
+    if (options.loop_coda != "universal" && options.loop_coda != "compact") {
+        throw std::invalid_argument("loop_coda must be 'universal' or 'compact'");
     }
     if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
         throw std::invalid_argument("ctx tokens must be positive");

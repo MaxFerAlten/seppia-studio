@@ -51,6 +51,9 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.enable_spec = enable_spec;
     cfg.vram_budget_bytes = resolved.vram_budget_bytes;
     cfg.moe_host_bytes = resolved.options.moe_host_bytes;
+    cfg.loop_adapter_path = resolved.options.loop_adapter_path;
+    cfg.loop_passes = resolved.options.loop_passes;
+    cfg.loop_coda_profile = resolved.options.loop_coda;
     return cfg;
 }
 
