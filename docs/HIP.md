@@ -8,14 +8,26 @@ This fork adds an AMD HIP/ROCm backend. Upstream Seppia is CUDA-only; the HIP co
 behind the same seams. CUDA sources were reorganized and seamed during the port; CUDA
 behaviour is intended to be unchanged but was **not re-verified** in this fork.
 
-## Verified hardware
+## Hardware support
 
-- **RDNA3 `gfx1100`** (e.g. Radeon RX 7900 XTX, 24 GiB): built and run end to end.
-- ROCm 7.2.4 (`ROCM_PATH=/opt/rocm`), `hipBLASLt` for the dense GEMMs.
-- **RDNA4** (`gfx1200`/`gfx1201`): the backend is arch-generic and nominally supports
-  these targets, but it is **untested** (no RDNA4 hardware on hand) and there is no
-  `gfx1200` CMake preset. The AMD WMMA helpers in `src/kernels/common_hip/mma.cuh` must
-  be re-verified there before being trusted.
+- **Tested:** RDNA3 `gfx1100` (e.g. Radeon RX 7900 XTX, 24 GiB), ROCm 7.2.4, Linux.
+  Built and run end to end.
+- **Expected to work, untested:** RDNA4 `gfx1200`/`gfx1201`, and other RDNA3 SKUs
+  (`gfx1101`/`gfx1102`). The kernels use the same wave32 WMMA intrinsics
+  (`src/kernels/common_hip/mma.cuh`), but the WMMA oracle was not re-run on gfx12,
+  `src/gpu/hip/hip_facts.h` and the SMEM sizing are calibrated for gfx1100, and no such
+  hardware was available here. Build with an arch override:
+
+  ```bash
+  cmake -S . -B build/gfx1200 -DCMAKE_BUILD_TYPE=Release \
+    -DSEPPIA_ENABLE_CUDA=OFF -DSEPPIA_ENABLE_HIP=ON \
+    -DSEPPIA_BUILD_TESTS=ON -DSEPPIA_BUILD_CLI=ON \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1200
+  cmake --build build/gfx1200 -j
+  ```
+
+- **Not supported:** RDNA2 and older AMD (no WMMA), CDNA, and the NVIDIA/CUDA path
+  (upstream; intended unchanged, not re-verified in this fork).
 
 ## What is ported
 

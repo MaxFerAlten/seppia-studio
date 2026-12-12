@@ -44,6 +44,17 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 This fork is a **finished experiment, not an actively maintained project**. It is published
 as-is as a handoff: take it, fork it, or read it — no further development is planned here.
 
+**Hardware**
+
+- **Tested:** RDNA3 `gfx1100` (Radeon RX 7900 XTX, 24 GiB), ROCm 7.2.4, Linux,
+  Qwen4-35B-A3B `UD-Q4_K_M`.
+- **Expected to work, untested:** RDNA4 `gfx1200`/`gfx1201` and other RDNA3 SKUs
+  (`gfx1101`/`gfx1102`). The kernels use the same wave32 WMMA intrinsics, but the WMMA
+  oracle was not re-run on gfx12, `hip_facts`/SMEM sizing are calibrated for gfx1100, and
+  no such hardware was available here. Build with an arch override (see docs/HIP.md).
+- **Not supported:** RDNA2 and older AMD (no WMMA), CDNA, and the NVIDIA/CUDA path
+  (upstream; intended unchanged, not re-verified in this fork).
+
 **Done** (verified end to end on RDNA3 `gfx1100`, RX 7900 XTX 24 GiB, ROCm 7.2.4):
 
 - HIP/ROCm backend behind `SEPPIA_ENABLE_HIP` (`cmake --preset gfx1100`).
