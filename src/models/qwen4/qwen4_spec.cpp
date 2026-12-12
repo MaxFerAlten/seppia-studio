@@ -6,6 +6,7 @@
 #include "core/cuda/check.h"
 #endif
 #include "core/host/check.h"
+#include "core/host/os.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -461,11 +462,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
 
 #ifdef SEPPIA_HIP_BACKEND
-            // HIP: the narrow decode batch path (attn::decode m>=2) requires tensor cores
-            // (phase 2: TC off) and fails loud, so temp0/no-penalty narrow verify is
-            // rerouted through the wide/prefill path. CUDA keeps the original decode path
-            // (the `if`/`else` below is compiled out there, leaving the plain decode block).
-            if (can_wide_verify) {
+            // HIP A1 reroute: temp0 narrow verify may ride the wide/prefill path.
+            // Opt-in only (SEPPIA_HIP_A1_REROUTE=1). The default uses the decode
+            // batch path, which qwen4 drives through attn::gqa_decode (scalar,
+            // m=1..8) and is both faster and numerically closer to baseline.
+            static const bool hip_a1_reroute = env::integer_or("SEPPIA_HIP_A1_REROUTE", 0) != 0;
+            if (can_wide_verify && hip_a1_reroute) {
                 // A1 reroute: temp0 narrow verify rides the wide/prefill path.
                 // attn::decode m>=2 requires tensor cores (HIP phase 2: TC off), so the
                 // decode batch path is unavailable on HIP; verify_wide_round ->
