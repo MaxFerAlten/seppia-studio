@@ -186,12 +186,22 @@ const uint16_t* Qwen4Runtime::replay_wide_accepted(std::span<const int32_t> toke
                                                    const uint16_t* decode_taps_dev) {
     copy_wide_checkpoint(false);
     const int n = static_cast<int>(tokens.size());
+#ifdef SEPPIA_HIP_BACKEND
+    // HIP: attn::decode m>=2 requires tensor cores (phase 2: TC off), so replaying an
+    // accepted prefix via run_decode_impl(n>=2) would fail loud. run_wide_layers is
+    // ported and covers every width (n <= k_suffix_wide_max_tokens+1); replay all
+    // widths through it on HIP.
+    (void)decode_taps_dev;
+    (void)n;
+    return run_wide_layers(tokens, round_pos, 1, need_dflash_taps, false).taps_ptr;
+#else
     if (n <= k_max_decode_m) {
         set_inputs(tokens, round_pos);
         (void)run_decode_impl(n, true, false);
         return decode_taps_dev;
     }
     return run_wide_layers(tokens, round_pos, 1, need_dflash_taps, false).taps_ptr;
+#endif
 }
 
 void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
@@ -377,6 +387,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
+        // True when verify_wide_round computed this round (wide draft, or the temp0
+        // narrow reroute below). Rollback must then replay via the wide path
+        // (replay_wide_accepted), not rollback_recurrent_to (decode-path snapshots).
+        bool wide_verify = is_wide;
 
         if (is_wide) {
             k_draft = wide_k;
@@ -438,40 +452,58 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     state_->host_draft_tokens_pinned[i];
             }
 
-            set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
-                       round_pos);
-            const float* logits = run_decode_impl(m, true, true);
-            logits = modifier.apply(logits, state_->dev_logits, state_->dev_tokens + 1, m,
-                                    model_.vocab_size, stream_.get());
-            if (constraint != nullptr) {
-                apply_batch_bitmask(bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
-                                    model_.vocab_size,
-                                    std::span<const int32_t>(state_->host_draft_tokens_pinned,
-                                                             static_cast<std::size_t>(k_draft)),
-                                    constraint, stream_.get());
-            }
+            if (can_wide_verify) {
+                // A1 reroute: temp0 narrow verify rides the wide/prefill path.
+                // attn::decode m>=2 requires tensor cores (HIP phase 2: TC off), so the
+                // decode batch path is unavailable on HIP; verify_wide_round ->
+                // run_wide_layers is ported and handles any width <= cap. Greedy
+                // (temp0) accept semantics match the decode verify path.
+                const WideVerifyOut wv = verify_wide_round(
+                    std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
+                    round_pos, need_dflash_taps, sampler, hws, modifier, constraint, drafter);
+                accepted = wv.accepted;
+                next_tok = wv.next_tok;
+                round_taps_ptr = wv.taps_ptr;
+                wide_verify = true;
+            } else {
+                // temp>0 / penalties: decode batch path. attn m>=2 needs tensor cores
+                // (HIP phase 2) -> fails loud on HIP; the full decode TC port is A2 (later).
+                set_inputs(std::span<const int32_t>(batch_tokens.data(),
+                                                static_cast<std::size_t>(m)),
+                           round_pos);
+                const float* logits = run_decode_impl(m, true, true);
+                logits = modifier.apply(logits, state_->dev_logits, state_->dev_tokens + 1, m,
+                                        model_.vocab_size, stream_.get());
+                if (constraint != nullptr) {
+                    apply_batch_bitmask(bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
+                                        model_.vocab_size,
+                                        std::span<const int32_t>(state_->host_draft_tokens_pinned,
+                                                                 static_cast<std::size_t>(k_draft)),
+                                        constraint, stream_.get());
+                }
 
-            draft::Proposal clipped = prop;
-            clipped.max_tokens = k_draft;
-            clipped.host_count = k_draft;
-            clipped.count_dev = nullptr;
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), stream_.get());
-            sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
-                           model_.vocab_size, vsc, hws);
+                draft::Proposal clipped = prop;
+                clipped.max_tokens = k_draft;
+                clipped.host_count = k_draft;
+                clipped.count_dev = nullptr;
+                nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                          state_->decode_scratch.capacity_bytes(), stream_.get());
+                sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
+                               model_.vocab_size, vsc, hws);
 #ifdef SEPPIA_HIP_BACKEND
-            HIP_CHECK(hipMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
-                                     sizeof(kernels::head::AcceptResult), hipMemcpyDeviceToHost,
-                                     stream_.get()));
+                HIP_CHECK(hipMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                         sizeof(kernels::head::AcceptResult), hipMemcpyDeviceToHost,
+                                         stream_.get()));
 #else
-            CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
-                                       sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
-                                       stream_.get()));
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                           sizeof(kernels::head::AcceptResult),
+                                           cudaMemcpyDeviceToHost, stream_.get()));
 #endif
-            cuda::sync_download(stream_.get());
+                cuda::sync_download(stream_.get());
 
-            accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
-            next_tok = state_->host_accept_pinned->next;
+                accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
+                next_tok = state_->host_accept_pinned->next;
+            }
         }
 
         for (int i = 0; i < accepted; ++i) {
@@ -505,7 +537,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
 
         if (keep_acc < k_draft) {
-            if (is_wide) {
+            if (wide_verify) {
                 round_taps_ptr = replay_wide_accepted(
                     std::span<const int32_t>(batch_tokens.data(),
                                              static_cast<std::size_t>(keep_acc + 1)),
