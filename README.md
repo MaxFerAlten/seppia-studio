@@ -116,6 +116,14 @@ reference for day-to-day chat.
 - **Finish A2** (tensor-core dense/attention for m=2..8): tighter decode and bit-exact
   spec-invariance at temperature 0.
 
+**Provenance of the loop implementation.** The looped-attention support
+(`src/kernels/loop_hip/`, `src/models/qwen4/loop_adapter.*`,
+`src/kernels/loop/loop_cuda_stub.*` and the matching L0 tests) does not exist upstream — it
+was written for this fork. If you want to carry it over, please take it together with the
+commits from this branch (merge or cherry-pick) rather than copying the files: the history
+carries the review context and the order of the changes. This is a courtesy request, not an
+additional license term; the code remains under BUSL-1.1.
+
 No further development is planned here; if you take it further, please keep the BUSL-1.1
 license and the limitations above intact. PRs/issues are welcome from whoever wants to pick
 it up.
