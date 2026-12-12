@@ -754,6 +754,7 @@ if(SEPPIA_BUILD_TESTS)
   # Loop adapter loader (L1 phase): host-only, path from argv, see tests/l0/loop_adapter_load.cpp.
   seppia_add_test(l0 loop_adapter_load tests/l0/loop_adapter_load.cpp seppia_loop_adapter_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
+  seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
   else()
