@@ -51,7 +51,8 @@ as-is as a handoff: take it, fork it, or read it — no further development is p
 - **Expected to work, untested:** RDNA4 `gfx1200`/`gfx1201` and other RDNA3 SKUs
   (`gfx1101`/`gfx1102`). The kernels use the same wave32 WMMA intrinsics, but the WMMA
   oracle was not re-run on gfx12, `hip_facts`/SMEM sizing are calibrated for gfx1100, and
-  no such hardware was available here. Build with an arch override (see docs/HIP.md).
+  no such hardware was available here. Build with the `gfx1200`/`gfx1201` presets (see
+  docs/HIP.md).
 - **Not supported:** RDNA2 and older AMD (no WMMA), CDNA, and the NVIDIA/CUDA path
   (upstream; intended unchanged, not re-verified in this fork).
 
@@ -487,11 +488,15 @@ Every `sm_86` and `sm_89` kernel is verified at zero register spills (`STACK:0 L
 ### AMD HIP/ROCm (this fork)
 
 ```bash
-export ROCM_PATH=/opt/rocm                                # your ROCm root
-cmake --preset gfx1100 && cmake --build --preset gfx1100 -j    # RDNA3 -> ./build/gfx1100/seppia
+export ROCM_PATH=/opt/rocm                                      # your ROCm root
+cmake --preset gfx1100 && cmake --build --preset gfx1100 -j     # RDNA3 (verified) -> ./build/gfx1100/seppia
+cmake --preset gfx1200 && cmake --build --preset gfx1200 -j     # RDNA4 (untested) -> ./build/gfx1200/seppia
+cmake --preset gfx1201 && cmake --build --preset gfx1201 -j     # RDNA4 (untested) -> ./build/gfx1201/seppia
 ```
 
-The HIP build needs the ROCm HIP runtime and `hipBLASLt`. Ported features, limitations, and
+The HIP build needs the ROCm HIP runtime and `hipBLASLt`; the installed ROCm must list the
+target architecture (`rocminfo`). For other RDNA3 SKUs (`gfx1101`/`gfx1102`), copy a preset
+and change `CMAKE_HIP_ARCHITECTURES` (and `binaryDir`). Ported features, limitations, and
 `gfx1100` benchmarks are in [docs/HIP.md](docs/HIP.md).
 
 CLI subcommands: `seppia serve`, `seppia bench`, `seppia ppl`, `seppia validate`, `seppia warmup`, `seppia suffix-build`, and `seppia doctor` (`--json`). Run `seppia <cmd> --help` for quantization, KV parking, NVMe spill, and vision streaming flags.

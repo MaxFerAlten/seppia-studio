@@ -102,17 +102,43 @@
       }
     },
     {
-      "name": "gfx1100",
-      "displayName": "AMD ROCm HIP — RDNA3 gfx1100 (ROCM_PATH env; toolchain auto-discovered)",
+      "name": "hip",
+      "hidden": true,
+      "displayName": "AMD ROCm HIP (arch set by the derived preset; ROCM_PATH env)",
       "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/gfx1100",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "SEPPIA_ENABLE_CUDA": "OFF",
         "SEPPIA_ENABLE_HIP": "ON",
         "SEPPIA_BUILD_TESTS": "ON",
-        "SEPPIA_BUILD_CLI": "ON",
+        "SEPPIA_BUILD_CLI": "ON"
+      }
+    },
+    {
+      "name": "gfx1100",
+      "inherits": "hip",
+      "displayName": "AMD ROCm HIP — RDNA3 gfx1100 (verified: RX 7900 XTX)",
+      "binaryDir": "${sourceDir}/build/gfx1100",
+      "cacheVariables": {
         "CMAKE_HIP_ARCHITECTURES": "gfx1100"
+      }
+    },
+    {
+      "name": "gfx1200",
+      "inherits": "hip",
+      "displayName": "AMD ROCm HIP — RDNA4 gfx1200 (untested: RX 9070 series)",
+      "binaryDir": "${sourceDir}/build/gfx1200",
+      "cacheVariables": {
+        "CMAKE_HIP_ARCHITECTURES": "gfx1200"
+      }
+    },
+    {
+      "name": "gfx1201",
+      "inherits": "hip",
+      "displayName": "AMD ROCm HIP — RDNA4 gfx1201 (untested: RX 9060 series)",
+      "binaryDir": "${sourceDir}/build/gfx1201",
+      "cacheVariables": {
+        "CMAKE_HIP_ARCHITECTURES": "gfx1201"
       }
     }
   ],
@@ -156,6 +182,14 @@
     {
       "name": "gfx1100",
       "configurePreset": "gfx1100"
+    },
+    {
+      "name": "gfx1200",
+      "configurePreset": "gfx1200"
+    },
+    {
+      "name": "gfx1201",
+      "configurePreset": "gfx1201"
     }
   ],
   "testPresets": [

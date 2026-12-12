@@ -16,15 +16,16 @@ behaviour is intended to be unchanged but was **not re-verified** in this fork.
   (`gfx1101`/`gfx1102`). The kernels use the same wave32 WMMA intrinsics
   (`src/kernels/common_hip/mma.cuh`), but the WMMA oracle was not re-run on gfx12,
   `src/gpu/hip/hip_facts.h` and the SMEM sizing are calibrated for gfx1100, and no such
-  hardware was available here. Build with an arch override:
+  hardware was available here. Build with the matching preset (the installed ROCm must
+  list the architecture in `rocminfo`):
 
   ```bash
-  cmake -S . -B build/gfx1200 -DCMAKE_BUILD_TYPE=Release \
-    -DSEPPIA_ENABLE_CUDA=OFF -DSEPPIA_ENABLE_HIP=ON \
-    -DSEPPIA_BUILD_TESTS=ON -DSEPPIA_BUILD_CLI=ON \
-    -DCMAKE_HIP_ARCHITECTURES=gfx1200
-  cmake --build build/gfx1200 -j
+  cmake --preset gfx1200 && cmake --build --preset gfx1200 -j
+  cmake --preset gfx1201 && cmake --build --preset gfx1201 -j
   ```
+
+  For other RDNA3 SKUs (`gfx1101`/`gfx1102`), copy a preset and change
+  `CMAKE_HIP_ARCHITECTURES` (and `binaryDir`).
 
 - **Not supported:** RDNA2 and older AMD (no WMMA), CDNA, and the NVIDIA/CUDA path
   (upstream; intended unchanged, not re-verified in this fork).
@@ -79,9 +80,16 @@ collapses to zero past 32K prompt tokens (measured: 0 accepted tokens over 299 r
 ## Build
 
 ```bash
-export ROCM_PATH=/opt/rocm          # or your ROCm install root
-cmake --preset gfx1100              # RDNA3 (gfx1100)
-cmake --build --preset gfx1100 -j   # -> build/gfx1100/seppia
+export ROCM_PATH=/opt/rocm                  # or your ROCm install root
+
+cmake --preset gfx1100                      # verified: RDNA3 gfx1100
+cmake --build --preset gfx1100 -j           # -> build/gfx1100/seppia
+
+cmake --preset gfx1200                      # untested: RDNA4 gfx1200
+cmake --build --preset gfx1200 -j           # -> build/gfx1200/seppia
+
+cmake --preset gfx1201                      # untested: RDNA4 gfx1201
+cmake --build --preset gfx1201 -j           # -> build/gfx1201/seppia
 ```
 
 The HIP build needs the ROCm HIP runtime and `hipBLASLt`. Do not build the HIP target
