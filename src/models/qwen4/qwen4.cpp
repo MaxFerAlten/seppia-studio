@@ -214,7 +214,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     SEPPIA_CHECK(cfg_.loop_passes == 1 || cfg_.loop_adapter_path.has_value(),
-                 "qwen4: loop_passes > 1 requires --loop-adapter (loop weights)");
+                 "qwen4: loop_passes must be 1 (T=1), or >1 with --loop-adapter (loop weights)");
     load_loop_adapter();
     loop_active_ = loop_adapter_.loaded() && cfg_.loop_passes > 1;
     if (cfg_.loop_passes > 1) {
@@ -266,13 +266,15 @@ void Qwen4Runtime::load_loop_adapter() {
     const int core_len = loop_adapter_.core_end() - core_first;
     const int coda_first = loop_adapter_.coda_begin();
     const int coda_len = loop_adapter_.coda_end() - coda_first;
-    SEPPIA_CHECK(core_first >= 0 && core_first + core_len <= model_.num_layers &&
+    SEPPIA_CHECK(core_first == k_core_first && core_first + core_len == k_core_end &&
                      coda_first >= 0 && coda_first + coda_len <= model_.num_layers,
-                 "qwen4: loop adapter layer range exceeds model (num_layers=" +
-                     std::to_string(model_.num_layers) + ", core=[" +
+                 "qwen4: loop adapter ranges invalid (core must be canonical [" +
+                     std::to_string(k_core_first) + "," + std::to_string(k_core_end) +
+                     ") for the recurrent state slots; got core=[" +
                      std::to_string(core_first) + "," + std::to_string(core_first + core_len) +
                      "), coda=[" + std::to_string(coda_first) + "," +
-                     std::to_string(coda_first + coda_len) + ")");
+                     std::to_string(coda_first + coda_len) + "), num_layers=" +
+                     std::to_string(model_.num_layers) + ")");
     const int passes_used = cfg_.loop_passes - 1;
     std::size_t bytes = 0;
     for (int p = 1; p <= passes_used; ++p) {
@@ -1386,6 +1388,22 @@ bool Qwen4Runtime::adopt_device_checkpoint(std::span<const int32_t> metadata,
     state_->ckpt_token_history.assign(tokens.begin(), tokens.end());
     state_->ckpt_pos = metadata[2];
     state_->ckpt_rope_pos_delta = static_cast<int64_t>((rope_hi << 32) | rope_lo);
+#ifdef SEPPIA_HIP_BACKEND
+    // Re-derive the sticky </think> gate over the adopted span. The parked prefix may
+    // contain a </think> (kLoopThinkEndId) before ckpt_pos; leaving the gate open (fresh
+    // process) or stale (another conversation's close_pos on a shared runtime) makes the
+    // resumed suffix run coda LoRA without cd scaling -> silently wrong output.
+    // can_adopt guarantees tokens.size()==ckpt_pos, so the full [0, ckpt_pos) span is here.
+    if (loop_active_) {
+        loop_sticky_.close_pos = kernels::loop::StickyCloseGate::k_open;
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] == kernels::loop::kLoopThinkEndId) {
+                loop_sticky_.close_pos = static_cast<int64_t>(i);
+                break;
+            }
+        }
+    }
+#endif
     return true;
 }
 

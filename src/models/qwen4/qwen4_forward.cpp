@@ -1354,6 +1354,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                            ? c.alloc_ws(kernels::moe::exl3_v2_scratch_bytes(tokens, shape))
                            : nn::Workspace{};
         const bool fork_shared = !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
+        // mlp loop hook scratch: allocated unconditionally (BEFORE the measure gate below)
+        // so a measuring pass sizes it. The hook kernels live inside the gate (real-only);
+        // this matches the expert-scratch pattern above (alloc measured, kernels gated).
+        // Without it the mlp hook stays out of decode_scratch -> runtime overflow.
+        nn::Tensor<float> mlp_x_f{}, mlp_y_f{}, mlp_lws{};
+        if (mlp_loop != nullptr) {
+            mlp_x_f = c.alloc<float>(tokens, mlp_loop->in_dim);
+            mlp_y_f = c.alloc<float>(tokens, mlp_loop->out_dim);
+            mlp_lws = c.alloc<float>(tokens, mlp_loop->rank);
+        }
         if (!c.is_measuring()) {
             kernels::dense::Router rcall{};
             rcall.x_bf16 = x.data;
@@ -1426,22 +1436,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     mlp.data, tokens, hidden, c.stream);
             }
             if (mlp_loop != nullptr) {
-                // Alloc unconditionally so a measuring pass sizes the hook scratch;
-                // kernels run only for real (scratch is null while measuring).
-                auto x_f = c.alloc<float>(tokens, mlp_loop->in_dim);
-                auto y_f = c.alloc<float>(tokens, mlp_loop->out_dim);
-                auto lws = c.alloc<float>(tokens, mlp_loop->rank);
-                if (!c.is_measuring()) {
-                    kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tokens * mlp_loop->in_dim,
-                                                   c.stream);
-                    kernels::loop::cvt_bf16_to_f32(mlp.data, y_f.data, tokens * mlp_loop->out_dim,
-                                                   c.stream);
-                    kernels::loop::lora_delta(x_f.data, mlp_loop->a, mlp_loop->b, y_f.data, tokens,
-                                              mlp_loop->in_dim, mlp_loop->out_dim, mlp_loop->rank,
-                                              mlp_loop->flag, mlp_loop->cd, lws.data, c.stream);
-                    kernels::loop::cvt_f32_to_bf16(y_f.data, mlp.data, tokens * mlp_loop->out_dim,
-                                                   c.stream);
-                }
+                // Scratch (mlp_x_f/mlp_y_f/mlp_lws) was allocated above the measure gate so
+                // sizing saw it; this block is inside the !is_measuring gate, so these kernels
+                // are real-only. Adds the mlp LoRA delta to the materialized mlp output between
+                // materialize and residual inject.
+                kernels::loop::cvt_bf16_to_f32(x.data, mlp_x_f.data, tokens * mlp_loop->in_dim,
+                                               c.stream);
+                kernels::loop::cvt_bf16_to_f32(mlp.data, mlp_y_f.data, tokens * mlp_loop->out_dim,
+                                               c.stream);
+                kernels::loop::lora_delta(mlp_x_f.data, mlp_loop->a, mlp_loop->b, mlp_y_f.data,
+                                          tokens, mlp_loop->in_dim, mlp_loop->out_dim,
+                                          mlp_loop->rank, mlp_loop->flag, mlp_loop->cd,
+                                          mlp_lws.data, c.stream);
+                kernels::loop::cvt_f32_to_bf16(mlp_y_f.data, mlp.data, tokens * mlp_loop->out_dim,
+                                               c.stream);
             }
             next_hc_q8_ready = kernels_q4::residual_inject_norm(
                 hc_state.data, mlp.data, inject_w, next_norm_w, hc_norm_out.data, tokens, hidden,
