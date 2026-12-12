@@ -139,6 +139,14 @@ These are single-machine numbers on one RX 7900 XTX; treat them as directional.
 - `--vram-budget` controls how many experts stay in VRAM; the remainder park in pinned
   host RAM. Spec decode benefits strongly from keeping experts resident.
 
+**Provenance of the loop implementation.** The looped-attention support
+(`src/kernels/loop_hip/`, `src/models/qwen4/loop_adapter.*`,
+`src/kernels/loop/loop_cuda_stub.*` and the matching L0 tests) does not exist upstream — it
+was written for this fork. If you want to carry it over, please take it together with the
+commits from this branch (merge or cherry-pick) rather than copying the files: the history
+carries the review context and the order of the changes. This is a courtesy request, not an
+additional license term; the code remains under BUSL-1.1.
+
 ## License & authorship
 
 The HIP port is a fork of [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) and
