@@ -213,8 +213,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
-    SEPPIA_CHECK(cfg_.loop_passes == 1 || cfg_.loop_adapter_path.has_value(),
-                 "qwen4: loop_passes must be 1 (T=1), or >1 with --loop-adapter (loop weights)");
+    SEPPIA_CHECK(cfg_.loop_passes >= 1 && (cfg_.loop_passes == 1 || cfg_.loop_adapter_path.has_value()),
+                 "qwen4: loop_passes must be >= 1 (T=1), or > 1 with --loop-adapter (loop weights)");
     load_loop_adapter();
     loop_active_ = loop_adapter_.loaded() && cfg_.loop_passes > 1;
     if (cfg_.loop_passes > 1) {
@@ -267,6 +267,7 @@ void Qwen4Runtime::load_loop_adapter() {
     const int coda_first = loop_adapter_.coda_begin();
     const int coda_len = loop_adapter_.coda_end() - coda_first;
     SEPPIA_CHECK(core_first == k_core_first && core_first + core_len == k_core_end &&
+                     k_core_end <= model_.num_layers &&
                      coda_first >= 0 && coda_first + coda_len <= model_.num_layers,
                  "qwen4: loop adapter ranges invalid (core must be canonical [" +
                      std::to_string(k_core_first) + "," + std::to_string(k_core_end) +

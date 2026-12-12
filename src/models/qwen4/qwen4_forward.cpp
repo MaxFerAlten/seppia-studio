@@ -1468,9 +1468,32 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                       &cfg_.profile.precision.paths, shape};
     moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true);
 
+    // mlp loop hook scratch: allocated above the measure gate so a measuring
+    // prefill pass sizes it (mirror of the decode hook in the !is_prefill branch).
+    nn::Tensor<float> mlp_x_f{}, mlp_y_f{}, mlp_lws{};
+    if (mlp_loop != nullptr) {
+        mlp_x_f = c.alloc<float>(tokens, mlp_loop->in_dim);
+        mlp_y_f = c.alloc<float>(tokens, mlp_loop->out_dim);
+        mlp_lws = c.alloc<float>(tokens, mlp_loop->rank);
+    }
+
     if (!c.is_measuring()) {
         kernels_q4::materialize_mlp_out(nullptr, moe_bf16.data, shared_out.data, shared_gate.data,
                                         nullptr, 0, 0, mlp.data, tokens, hidden, c.stream);
+        if (mlp_loop != nullptr) {
+            // Add the mlp LoRA delta to the materialized output between
+            // materialize and residual inject (mirror of the decode hook).
+            kernels::loop::cvt_bf16_to_f32(x.data, mlp_x_f.data, tokens * mlp_loop->in_dim,
+                                           c.stream);
+            kernels::loop::cvt_bf16_to_f32(mlp.data, mlp_y_f.data, tokens * mlp_loop->out_dim,
+                                           c.stream);
+            kernels::loop::lora_delta(mlp_x_f.data, mlp_loop->a, mlp_loop->b, mlp_y_f.data,
+                                      tokens, mlp_loop->in_dim, mlp_loop->out_dim,
+                                      mlp_loop->rank, mlp_loop->flag, mlp_loop->cd,
+                                      mlp_lws.data, c.stream);
+            kernels::loop::cvt_f32_to_bf16(mlp_y_f.data, mlp.data, tokens * mlp_loop->out_dim,
+                                           c.stream);
+        }
         (void)kernels_q4::residual_inject_norm(hc_state.data, mlp.data, inject_w, next_norm_w,
                                                hc_norm_out.data, tokens, hidden, hc_count,
                                                model_.rms_norm_eps, c.stream);
