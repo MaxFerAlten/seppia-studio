@@ -289,7 +289,7 @@ struct State {
     cuda::Arena m_prev_arena;
     float* loop_anchor = nullptr;
     float* loop_mprev = nullptr;
-    float* loop_flag_dev = nullptr;  // sticky flags [k_max_decode_m]
+    float* loop_flag_dev = nullptr;  // sticky flags [max(k_max_decode_m, prefill chunk)]
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;

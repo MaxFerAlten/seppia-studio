@@ -1425,19 +1425,23 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     moe_acc.data, nullptr, shared_out.data, shared_gate.data, nullptr, 0, 0,
                     mlp.data, tokens, hidden, c.stream);
             }
-            if (mlp_loop != nullptr && !c.is_measuring()) {
+            if (mlp_loop != nullptr) {
+                // Alloc unconditionally so a measuring pass sizes the hook scratch;
+                // kernels run only for real (scratch is null while measuring).
                 auto x_f = c.alloc<float>(tokens, mlp_loop->in_dim);
                 auto y_f = c.alloc<float>(tokens, mlp_loop->out_dim);
                 auto lws = c.alloc<float>(tokens, mlp_loop->rank);
-                kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tokens * mlp_loop->in_dim,
-                                               c.stream);
-                kernels::loop::cvt_bf16_to_f32(mlp.data, y_f.data, tokens * mlp_loop->out_dim,
-                                               c.stream);
-                kernels::loop::lora_delta(x_f.data, mlp_loop->a, mlp_loop->b, y_f.data, tokens,
-                                          mlp_loop->in_dim, mlp_loop->out_dim, mlp_loop->rank,
-                                          mlp_loop->flag, mlp_loop->cd, lws.data, c.stream);
-                kernels::loop::cvt_f32_to_bf16(y_f.data, mlp.data, tokens * mlp_loop->out_dim,
-                                               c.stream);
+                if (!c.is_measuring()) {
+                    kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tokens * mlp_loop->in_dim,
+                                                   c.stream);
+                    kernels::loop::cvt_bf16_to_f32(mlp.data, y_f.data, tokens * mlp_loop->out_dim,
+                                                   c.stream);
+                    kernels::loop::lora_delta(x_f.data, mlp_loop->a, mlp_loop->b, y_f.data, tokens,
+                                              mlp_loop->in_dim, mlp_loop->out_dim, mlp_loop->rank,
+                                              mlp_loop->flag, mlp_loop->cd, lws.data, c.stream);
+                    kernels::loop::cvt_f32_to_bf16(y_f.data, mlp.data, tokens * mlp_loop->out_dim,
+                                                   c.stream);
+                }
             }
             next_hc_q8_ready = kernels_q4::residual_inject_norm(
                 hc_state.data, mlp.data, inject_w, next_norm_w, hc_norm_out.data, tokens, hidden,
@@ -1519,19 +1523,23 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                 gdn_state_slot(layer_idx, pass, state_->num_gdn, full_iv), x,
                                 x_q8_ready, is_prefill, record_snapshots);
         const LoopLoraSel attn_sel = loop_select(pass, layer_idx, false);
-        if (attn_sel.active() && !c.is_measuring()) {
+        if (attn_sel.active()) {
+            // Alloc unconditionally so a measuring pass sizes the hook scratch; the
+            // kernels run only for real (scratch pointers are null while measuring).
             const int tk = hc_state.rows;
             auto x_f = c.alloc<float>(tk, attn_sel.in_dim);
             auto y_f = c.alloc<float>(tk, attn_sel.out_dim);
             auto lws = c.alloc<float>(tk, attn_sel.rank);
-            kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tk * attn_sel.in_dim, c.stream);
-            kernels::loop::cvt_bf16_to_f32(attn_out.data, y_f.data, tk * attn_sel.out_dim,
-                                           c.stream);
-            kernels::loop::lora_delta(x_f.data, attn_sel.a, attn_sel.b, y_f.data, tk,
-                                      attn_sel.in_dim, attn_sel.out_dim, attn_sel.rank,
-                                      attn_sel.flag, attn_sel.cd, lws.data, c.stream);
-            kernels::loop::cvt_f32_to_bf16(y_f.data, attn_out.data, tk * attn_sel.out_dim,
-                                           c.stream);
+            if (!c.is_measuring()) {
+                kernels::loop::cvt_bf16_to_f32(x.data, x_f.data, tk * attn_sel.in_dim, c.stream);
+                kernels::loop::cvt_bf16_to_f32(attn_out.data, y_f.data, tk * attn_sel.out_dim,
+                                              c.stream);
+                kernels::loop::lora_delta(x_f.data, attn_sel.a, attn_sel.b, y_f.data, tk,
+                                          attn_sel.in_dim, attn_sel.out_dim, attn_sel.rank,
+                                          attn_sel.flag, attn_sel.cd, lws.data, c.stream);
+                kernels::loop::cvt_f32_to_bf16(y_f.data, attn_out.data, tk * attn_sel.out_dim,
+                                              c.stream);
+            }
         }
         hc_q8_valid = false;
         if (!c.is_measuring()) {
@@ -1638,13 +1646,20 @@ void Qwen4Runtime::loop_mixer_step(int il, nn::Ctx& c,
     const int rank = loop_adapter_.mixer_rank();
     const int tokens = hc_state.rows;
     const auto& dev = loop_dev_.mixers[static_cast<std::size_t>(il - loop_adapter_.core_begin())];
+    // Scoped: h_f32/ws are released per call so the extra-pass loop (one call per core
+    // layer) does not accumulate ~16x mixer scratch in the arena. Allocs still bump the
+    // peak, so a measuring pass sizes prefill/decode scratch for the mixer. Reuse is
+    // stream-ordered (later kernels on c.stream run after these), same as run_layer scopes.
+    auto sc = c.scope();
     auto h_f32 = c.alloc<float>(tokens, hd);
     auto ws = c.alloc<float>(tokens, hd + rank);
-    kernels::loop::cvt_bf16_to_f32(hc_state.data, h_f32.data, tokens * hd, c.stream);
-    kernels::loop::cross_pass_mixer(h_f32.data, state_->loop_mprev, dev[0], dev[1], dev[2], dev[3],
-                                    tokens, hd, rank, kernels::loop::kMixerEps, ws.data,
-                                    c.stream);
-    kernels::loop::cvt_f32_to_bf16(h_f32.data, hc_state.data, tokens * hd, c.stream);
+    if (!c.is_measuring()) {
+        kernels::loop::cvt_bf16_to_f32(hc_state.data, h_f32.data, tokens * hd, c.stream);
+        kernels::loop::cross_pass_mixer(h_f32.data, state_->loop_mprev, dev[0], dev[1], dev[2],
+                                        dev[3], tokens, hd, rank, kernels::loop::kMixerEps,
+                                        ws.data, c.stream);
+        kernels::loop::cvt_f32_to_bf16(h_f32.data, hc_state.data, tokens * hd, c.stream);
+    }
 }
 
 void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
@@ -1687,13 +1702,25 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
     } else {
         const int cf = loop_adapter_.core_begin();
         const int ce = loop_adapter_.core_end();
+        // Checkpoint cvt kernels are skipped while measuring: a measure Ctx has a null
+        // stream and dev_hc_mid holds stale bytes, so launching them would do real (wasted)
+        // GPU work during sizing. Allocs above still size the scratch; runtime writes these
+        // buffers before any read, so skipping them here cannot expose an uninitialized read.
         run_span(0, cf, 0);
-        kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_anchor, m * hc_dim, c.stream);
-        run_span(cf, ce, 0);
-        kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, m * hc_dim, c.stream);
-        for (int p = 1; p < cfg_.loop_passes; ++p) {
-            kernels::loop::cvt_f32_to_bf16(state_->loop_anchor, hc_state.data, m * hc_dim,
+        if (!c.is_measuring()) {
+            kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_anchor, m * hc_dim,
                                            c.stream);
+        }
+        run_span(cf, ce, 0);
+        if (!c.is_measuring()) {
+            kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, m * hc_dim,
+                                           c.stream);
+        }
+        for (int p = 1; p < cfg_.loop_passes; ++p) {
+            if (!c.is_measuring()) {
+                kernels::loop::cvt_f32_to_bf16(state_->loop_anchor, hc_state.data, m * hc_dim,
+                                               c.stream);
+            }
             // The fusion caches describe the layer boundary the previous pass ended
             // on (ce-1 -> coda); after the anchor restore they no longer match the
             // restored h, so drop them and let the first core layer recompute.
@@ -1707,8 +1734,10 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
                           state_->dev_pos, nullptr, false, sparse_qsa, record_snapshots,
                           state_->dev_taps, p);
             }
-            kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, m * hc_dim,
-                                           c.stream);
+            if (!c.is_measuring()) {
+                kernels::loop::cvt_bf16_to_f32(hc_state.data, state_->loop_mprev, m * hc_dim,
+                                               c.stream);
+            }
         }
         run_span(ce, model_.num_layers, 0);
     }

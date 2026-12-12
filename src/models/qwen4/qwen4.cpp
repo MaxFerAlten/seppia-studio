@@ -213,6 +213,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
+    SEPPIA_CHECK(cfg_.loop_passes == 1 || cfg_.loop_adapter_path.has_value(),
+                 "qwen4: loop_passes > 1 requires --loop-adapter (loop weights)");
     load_loop_adapter();
     loop_active_ = loop_adapter_.loaded() && cfg_.loop_passes > 1;
     if (cfg_.loop_passes > 1) {
@@ -264,6 +266,13 @@ void Qwen4Runtime::load_loop_adapter() {
     const int core_len = loop_adapter_.core_end() - core_first;
     const int coda_first = loop_adapter_.coda_begin();
     const int coda_len = loop_adapter_.coda_end() - coda_first;
+    SEPPIA_CHECK(core_first >= 0 && core_first + core_len <= model_.num_layers &&
+                     coda_first >= 0 && coda_first + coda_len <= model_.num_layers,
+                 "qwen4: loop adapter layer range exceeds model (num_layers=" +
+                     std::to_string(model_.num_layers) + ", core=[" +
+                     std::to_string(core_first) + "," + std::to_string(core_first + core_len) +
+                     "), coda=[" + std::to_string(coda_first) + "," +
+                     std::to_string(coda_first + coda_len) + ")");
     const int passes_used = cfg_.loop_passes - 1;
     std::size_t bytes = 0;
     for (int p = 1; p <= passes_used; ++p) {
@@ -892,6 +901,20 @@ void Qwen4Runtime::allocate_scratch() {
             run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                       next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr,
                       true, false, false, nullptr);
+        }
+        // Loop path scratch (T>1): the extra passes add the cross-pass mixer and the
+        // core-layer LoRA hooks, which the flat pass-0 loop above does not measure.
+        // Mirror one representative core layer + the mixer so prefill_scratch covers the
+        // runtime loop path; kernels are gated while measuring, allocs bump the peak.
+        // Flags reset to mirror the extra-pass anchor restore (norm recompute = max scratch).
+        if (loop_active_) {
+            const int cf = loop_adapter_.core_begin();
+            hc_norm_valid = false;
+            hc_q8_valid = false;
+            loop_mixer_step(cf, mp, hc_state);
+            run_layer(mp, cf, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                      next_layer_norm_w(cf, model_.num_layers, false), false, 0, nullptr, nullptr,
+                      true, false, false, nullptr, 1);
         }
         {
             bool dummy_q8 = false;
