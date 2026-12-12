@@ -34,7 +34,6 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
-#include <stdexcept>
 
 namespace seppia::models::qwen4 {
 namespace {
@@ -47,17 +46,6 @@ constexpr int k_mtp_suffix_t1_min_len = 8;
 constexpr float k_mtp_d1_t1_min_conf = 0.45f;
 constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
 constexpr std::size_t k_host_conf_off = 2048;
-
-#ifdef SEPPIA_HIP_BACKEND
-// MTP speculative decoding needs the dflash2 top-k staging kernels, which are
-// CUDA-only for now (full dflash2 port = P3.2d). make_mtp_drafter() gates the
-// whole path under HIP; these throws are the fail-loud backstop for any code
-// path that would reach a dflash2 call site.
-[[noreturn]] inline void mtp_dflash2_gate() {
-    throw std::runtime_error("MTP/speculative decode not supported on the HIP backend yet; "
-                             "dflash2 kernels pending");
-}
-#endif
 
 bool is_strong_suffix(const draft::SuffixMatch& m, bool stochastic) noexcept {
     return stochastic ? (m.count >= 2 && m.match_len >= k_mtp_suffix_t1_min_len) : m.is_strong();
@@ -648,15 +636,9 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
         auto stage_vals = c.alloc<float>(1, dflash2::k_topk_chunks * top_k);
         auto stage_ids = c.alloc<int32_t>(1, dflash2::k_topk_chunks * top_k);
         if (!c.is_measuring()) {
-#ifdef SEPPIA_HIP_BACKEND
-            (void)stage_vals;
-            (void)stage_ids;
-            mtp_dflash2_gate();
-#else
             dflash2::kernels::topk_candidates(step_logits.data, 1, pruned_w.rows, stride, top_k,
                                               1.0f, 0.0f, stage_vals.data, stage_ids.data, cand_ids,
                                               cand_vals, c.stream, pruned_w.row_map);
-#endif
             emit_commit();
         }
         return;
@@ -1609,11 +1591,10 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens) {
-    // HIP: the dflash2 top-k merge kernel is now ported (dflash2_topk_hip.hip) and
-    // the gemv_topk staging kernel was already on HIP, so the MTP drafter path is
-    // constructible on HIP. The pruned topk_candidates fallback below stays gated
-    // (CUDA-only) — the MTP head (Q8_0 int8) selects the gemv path, so the fallback
-    // is not reached; a non-gemv head on HIP fails loud there instead.
+    // HIP: both the top-k staging (topk_candidates) and the merge (topk_merge) are
+    // now ported (dflash2_topk_hip.hip), so the MTP drafter path is constructible on
+    // HIP. The MTP lm head (Q8_0) is not int8, so gemv_topk is not selected; emit_head
+    // falls through to the generic non-TC topk_candidates path, which now runs on HIP.
     if (kind == draft::Kind::hybrid ||
         (kind == draft::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
         return std::make_unique<HybridMtpDrafter>(rt, settings, max_ctx_tokens, kind);

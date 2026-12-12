@@ -403,14 +403,19 @@ std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& setti
 #endif
 
 #ifdef SEPPIA_HIP_BACKEND
-// HIP: only topk_merge is ported (src/models/common/dflash2_topk_hip.hip) for the
-// MTP gemv_topk staging path; the rest of dflash2 stays CUDA-only and its call
-// sites fail loud under HIP.
+// HIP: topk_merge + topk_candidates are ported (src/models/common/dflash2_topk_hip.hip)
+// for the MTP emit_head top-k path; the rest of dflash2 stays CUDA-only and its
+// call sites fail loud under HIP.
 namespace kernels {
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
                 int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
                 float* unary_logits_out, Stream stream, const int32_t* row_map = nullptr);
+
+void topk_candidates(const float* logits, int rows, int valid_vocab, int row_stride, int top_k,
+                     float output_multiplier, float pre_softcap, float* stage_vals,
+                     int32_t* stage_ids, int32_t* cand_ids_out, float* unary_logits_out,
+                     Stream stream, const int32_t* row_map = nullptr);
 
 }  // namespace kernels
 #endif
