@@ -6,7 +6,6 @@
 #include "core/cuda/check.h"
 #endif
 #include "core/host/check.h"
-#include "core/host/os.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -118,15 +117,7 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     const int m = static_cast<int>(batch_tokens.size());
     const int k_draft = m - 1;
     copy_wide_checkpoint(true);
-#ifdef SEPPIA_HIP_BACKEND
-    // Narrow wide-verify (m <= k_max_decode_m) records per-token GDN snapshots so
-    // the accepted prefix can be restored by copy instead of a full replay.
-    const bool record_snapshots = m <= k_max_decode_m;
-#else
-    const bool record_snapshots = false;
-#endif
-    const WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true,
-                                           record_snapshots);
+    const WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true);
 
     WideVerifyOut out{0, 0, wp.taps_ptr};
     const nn::LmHead lm_head = make_lm_head();
@@ -461,30 +452,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     state_->host_draft_tokens_pinned[i];
             }
 
-#ifdef SEPPIA_HIP_BACKEND
-            // HIP A1 reroute: temp0 narrow verify may ride the wide/prefill path.
-            // Opt-in only (SEPPIA_HIP_A1_REROUTE=1). The default uses the decode
-            // batch path, which qwen4 drives through attn::gqa_decode (scalar,
-            // m=1..8) and is both faster and numerically closer to baseline.
-            static const bool hip_a1_reroute = env::integer_or("SEPPIA_HIP_A1_REROUTE", 0) != 0;
-            if (can_wide_verify && hip_a1_reroute) {
-                // A1 reroute: temp0 narrow verify rides the wide/prefill path.
-                // attn::decode m>=2 requires tensor cores (HIP phase 2: TC off), so the
-                // decode batch path is unavailable on HIP; verify_wide_round ->
-                // run_wide_layers is ported and handles any width <= cap. Greedy
-                // (temp0) accept semantics match the decode verify path.
-                const WideVerifyOut wv = verify_wide_round(
-                    std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
-                    round_pos, need_dflash_taps, sampler, hws, modifier, constraint, drafter);
-                accepted = wv.accepted;
-                next_tok = wv.next_tok;
-                round_taps_ptr = wv.taps_ptr;
-                wide_verify = true;
-            } else
-#endif
             {
-                // Decode batch path: HIP temp>0/penalties (attn m>=2 needs tensor cores -> A2
-                // later), and the original CUDA narrow verify (pre-9a90ed8).
+                // Decode batch path: temp>0/penalties and the stock narrow verify.
                 set_inputs(std::span<const int32_t>(batch_tokens.data(),
                                                 static_cast<std::size_t>(m)),
                            round_pos);
@@ -555,24 +524,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         if (keep_acc < k_draft) {
             if (wide_verify) {
-#ifdef SEPPIA_HIP_BACKEND
-                // Narrow wide-verify recorded per-token snapshots (m <= 8): restore
-                // the accepted prefix by copy. round_taps_ptr already points at the
-                // verify's hc rows, so advance() picks row keep_acc without a replay.
-                if (k_draft + 1 <= k_max_decode_m) {
-                    rollback_recurrent_to(keep_acc);
-                } else {
-                    round_taps_ptr = replay_wide_accepted(
-                        std::span<const int32_t>(batch_tokens.data(),
-                                                 static_cast<std::size_t>(keep_acc + 1)),
-                        round_pos, need_dflash_taps, taps_dev);
-                }
-#else
                 round_taps_ptr = replay_wide_accepted(
                     std::span<const int32_t>(batch_tokens.data(),
                                              static_cast<std::size_t>(keep_acc + 1)),
                     round_pos, need_dflash_taps, taps_dev);
-#endif
             } else {
                 rollback_recurrent_to(keep_acc);
             }

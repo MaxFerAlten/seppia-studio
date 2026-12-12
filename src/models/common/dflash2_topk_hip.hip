@@ -1,21 +1,5 @@
-// HIP port of the dflash2 top-k kernels (plan-mtp-and-moe-wmma step 2 / task B1).
-//
-// The CUDA original is src/models/common/dflash2_kernels.cu (topk_stage1_kernel,
-// topk_stage2_kernel, warp_topk_insert_ballot; dflash2 is CUDA-only, "P3.2d").
-// Two entry points are ported here:
-//   - topk_merge (topk_stage2_kernel): folds per-block partial top-k lists;
-//   - topk_candidates (topk_stage1_kernel + topk_merge): the generic non-TC
-//     top-k over a dense logits row, used by MtpDrafter::emit_head when the lm
-//     head is Q8_0 (not int8, so gemv_topk / the CUDA-only q6k path do not apply).
-//
-// The port is mechanical: every primitive used (__shfl_xor_sync, __shfl_sync,
-// __ballot_sync, __syncwarp, __ldg, __shared__, __syncthreads, tanhf,
-// topk_better, insert_topk_smem) is available under HIP, and gfx1100 is wave32,
-// so the warp orders match CUDA exactly. ROCm requires 64-bit warp masks
-// (0xFFFFFFFFull) for the sync/shuffle/ballot primitives. topk_better /
-// insert_topk_smem come from kernels/common_hip/topk.cuh (the HIP twin of
-// kernels/common/topk.cuh). Numerical validation (L0 vs oracle) is a
-// hardware-test item, deferred.
+// HIP port of the CUDA dflash2 top-k kernels: topk_merge (stage2) and topk_candidates (stage1+merge).
+// gfx1100 is wave32 so warp order matches CUDA; ROCm sync/shuffle/ballot need 64-bit masks.
 #include "models/common/dflash2.h"  // topk_merge/topk_candidates decls + k_max_top_k/k_topk_chunks
 #include "kernels/common_hip/topk.cuh"
 #include "core/hip/check.h"   // HIP_CHECK

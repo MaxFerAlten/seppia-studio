@@ -7,20 +7,12 @@
 
 namespace seppia::kernels::loop {
 
-// CrossPassMixer (authoritative: reference/dflash2-loop/q4_loop.cu; kernels k_dual_norm,
-// k_proj_a, k_silu, k_mix_add):
-//
-//   dn[t, k] = (m_prev[t, k] - h[t, k]) * rsqrt(mean_k (m_prev - h)^2 + eps) * norm[k]
-//   tmp[t, r] = sum_k dn[t, k] * mix_a[r, k]
-//   h[t, j] += gate[j] * sum_r silu(tmp[t, r]) * mix_b[j, r]
-//
-// One RMSNorm over the whole hidden width (hc * stream_dim = 8192), not per stream.
-// norm is the pre-folded (1 + mix_norm) weight and gate the pre-folded sigmoid
-// (done by the adapter loader). All math is FP32.
+// CrossPassMixer: dn=(m_prev-h)*rsqrt(mean(dn^2)+eps)*norm; tmp=mix_a*dn; h+=gate*silu(tmp)*mix_b.
+// One RMSNorm over hc*stream_dim=8192 (not per stream); norm/gate pre-folded; FP32.
 
-constexpr int kMixerHidden = 8192;  // hc(4) * stream_dim(2048)
-constexpr int kMixerRank = 56;
-constexpr float kMixerEps = 1e-6f;
+constexpr int k_mixer_hidden = 8192;  // hc(4) * stream_dim(2048)
+constexpr int k_mixer_rank = 56;
+constexpr float k_mixer_eps = 1e-6f;
 
 // FP32 scratch: one [tokens, hidden] norm buffer + one [tokens, rank] low-rank buffer.
 constexpr std::size_t mixer_workspace_floats(int tokens, int hidden, int rank) noexcept {

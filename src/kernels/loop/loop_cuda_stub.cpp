@@ -1,8 +1,4 @@
-// CUDA-side fail-loud stubs for the loop (T>1) kernel API. The real kernels are
-// HIP-only (src/kernels/loop_hip/). Loop is inert on CUDA: loop_active_ is false
-// because make_runtime_config drops the loop fields and throws on a loop request,
-// so none of these is ever reached. They exist so the shared model sources compile
-// and link on CUDA, and fail loud if that invariant ever breaks.
+// Fail-loud stubs for the HIP-only loop (T>1) kernels; unreachable on CUDA (loop is inert).
 #include "kernels/loop/loop_cuda_stub.h"
 
 #include <stdexcept>
