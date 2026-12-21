@@ -1,7 +1,11 @@
 #include "l0_common.h"
 
 #include "core/l2_window.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/gdn_hip/gdn.h"
+#else
 #include "kernels/gdn/gdn.h"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

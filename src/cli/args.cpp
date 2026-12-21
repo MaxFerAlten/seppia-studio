@@ -585,6 +585,14 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
               &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
+    ap.option("--loop-adapter", "PATH",
+              "looped adapter .safetensors (Qwen4 loop; required when --loop-passes > 1)",
+              &f.loop_adapter);
+    ap.option("--loop-passes", "N", "loop passes T (1 = stock single-pass bypass, default)",
+              &f.loop_passes);
+    std::vector<std::string> loop_coda_choices = {"universal", "compact"};
+    ap.option("--loop-coda", "{universal,compact}", "coda LoRA profile (default: universal)",
+              &f.loop_coda, std::move(loop_coda_choices));
     std::vector<std::string> drafters = enum_choices(draft::k_kind_names);
     drafters.insert(drafters.begin(), "auto");
     ap.option("--drafter", "{auto," + join_names(draft::k_kind_names) + "}",
@@ -801,6 +809,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
+    if (ap.given("--loop-adapter")) opt.loop_adapter_path = std::filesystem::path(f.loop_adapter);
+    if (ap.given("--loop-passes")) opt.loop_passes = f.loop_passes;
+    if (ap.given("--loop-coda")) opt.loop_coda = f.loop_coda;
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
     if (ap.given("--drafter")) {
         if (f.drafter == "auto") {

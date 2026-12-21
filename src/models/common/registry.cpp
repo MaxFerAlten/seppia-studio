@@ -9,6 +9,7 @@
 #include "models/common/probe.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
+#include "models/mistral5/probe.h"
 #include "models/nemochonk/probe.h"
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
@@ -129,6 +130,7 @@ std::span<const Family> families() noexcept {
         inkling2::family(),
         qwen4::family(),
         qwen35::family(),
+        mistral5::family(),
         Family{
             .id = ArchFamily::qwen3,
             .name = "qwen3",

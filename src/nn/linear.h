@@ -1,14 +1,22 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/blas_hip/blas.h"
+#else
 #include "kernels/blas/blas.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
 #include "nn/ctx.h"
 #include "nn/norm.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/weights.h"
 
-#include <cuda_bf16.h>
+#include "seppia/bf16.h"
 
 #include <cstddef>
 #include <cstdint>

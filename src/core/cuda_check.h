@@ -1,5 +1,15 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+
+#include "core/hip/check.h"
+namespace seppia {
+namespace cuda = hip;
+}
+#define CUDA_CHECK(expr) HIP_CHECK(expr)
+
+#else
+
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
@@ -84,3 +94,5 @@ class NothrowDeviceGuard {
 }  // namespace seppia::cuda
 
 #define CUDA_CHECK(expr) ::seppia::cuda::check((expr), #expr, __FILE__, __LINE__)
+
+#endif

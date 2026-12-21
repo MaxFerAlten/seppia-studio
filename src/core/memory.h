@@ -1,5 +1,14 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+
+#include "core/hip/memory.h"
+namespace seppia {
+namespace cuda = hip;
+}
+
+#else
+
 #include "core/math.h"
 #include "seppia/types.h"
 
@@ -201,3 +210,5 @@ std::optional<MappedHost> try_map(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes);
 
 }  // namespace seppia::cuda
+
+#endif

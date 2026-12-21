@@ -194,6 +194,9 @@ struct EngineFlags {
     std::string cuda_graphs;
     std::string strict_fastpath;
     int device = 0;
+    std::string loop_adapter;
+    int loop_passes = 1;
+    std::string loop_coda;
 };
 
 struct ServeFlags {

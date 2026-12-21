@@ -1,5 +1,14 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+
+#include "core/hip/graph.h"
+namespace seppia {
+namespace cuda = hip;
+}
+
+#else
+
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
@@ -39,3 +48,5 @@ class Graph {
 };
 
 }  // namespace seppia::cuda
+
+#endif

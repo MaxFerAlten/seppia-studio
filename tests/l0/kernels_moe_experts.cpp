@@ -1,9 +1,21 @@
 #include "l0_quant_helpers.h"
 
 #include "kernels/common/s8tc_moe_layout.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/cache.h"
+#else
 #include "kernels/moe/cache.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/moe.h"
+#else
 #include "kernels/moe/moe.h"
+#endif
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/inkling2/arch.h"
 #include "nn/moe.h"

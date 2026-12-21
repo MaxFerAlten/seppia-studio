@@ -801,6 +801,22 @@ void validate_options(const Options& options) {
                                         os::path_utf8(extra));
         }
     }
+    if (options.loop_passes < 1) {
+        throw std::invalid_argument("loop_passes must be >= 1");
+    }
+    if (options.loop_passes > 1 && !options.loop_adapter_path.has_value()) {
+        throw std::invalid_argument("loop_passes > 1 requires --loop-adapter PATH");
+    }
+    if (options.loop_adapter_path.has_value()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(*options.loop_adapter_path, ec)) {
+            throw std::invalid_argument("--loop-adapter path does not exist: " +
+                                        os::path_utf8(*options.loop_adapter_path));
+        }
+    }
+    if (options.loop_coda != "universal" && options.loop_coda != "compact") {
+        throw std::invalid_argument("--loop-coda must be 'universal' or 'compact'");
+    }
 }
 
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,

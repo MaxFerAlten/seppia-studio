@@ -1,5 +1,14 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+
+#include "core/hip/stream.h"
+namespace seppia {
+namespace cuda = hip;
+}
+
+#else
+
 #include "core/cuda_check.h"
 #include "seppia/types.h"
 
@@ -139,3 +148,5 @@ inline void sync_diagnostic(const Event& ev) { ev.sync(); }
 inline void drain_teardown(const Event& ev) noexcept { ev.sync_noexcept(); }
 
 }  // namespace seppia::cuda
+
+#endif

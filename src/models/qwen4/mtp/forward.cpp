@@ -4,10 +4,22 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
+#endif
 #include "kernels/head/topk_lm_head.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/rope_hip/rope.h"
+#else
 #include "kernels/rope/rope.h"
+#endif
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"

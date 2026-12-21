@@ -1,7 +1,19 @@
 #include "models/qwen4/mtp.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/rope_hip/rope.h"
+#else
 #include "kernels/rope/rope.h"
+#endif
 
 #include "core/check.h"
 #include "core/cuda_check.h"

@@ -173,10 +173,35 @@ void test_validation_and_resolve() {
              [](Options& o) { o.drafter.max_tokens = 0; },
              [](Options& o) { o.tier.host_mode = tier::HostMode::fixed_bytes; o.tier.host_budget_bytes = 0; },
              [](Options& o) { o.edit.steer_scale = std::numeric_limits<float>::quiet_NaN(); },
+             [](Options& o) { o.loop_passes = 0; },
+             [](Options& o) { o.loop_passes = 2; },
+             [](Options& o) { o.loop_coda = "bogus"; },
+             [](Options& o) {
+                 o.loop_adapter_path = "/nonexistent/sepia-loop-test.safetensors";
+                 o.loop_passes = 2;
+             },
          }) {
         Options bad;
         mutate(bad);
         SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+    }
+
+    {
+        const Options ok;
+        validate_options(ok);
+        SEPPIA_TEST_EQ(ok.loop_passes, 1);
+        SEPPIA_TEST_EQ(ok.loop_coda, std::string("universal"));
+        SEPPIA_TEST_CHECK(!ok.loop_adapter_path.has_value());
+    }
+    {
+        const std::filesystem::path tmp =
+            std::filesystem::temp_directory_path() / "sepia_loop_flags_test.safetensors";
+        { std::ofstream ofs(tmp, std::ios::binary); ofs << "x"; }
+        Options ok;
+        ok.loop_adapter_path = tmp;
+        ok.loop_passes = 2;
+        validate_options(ok);
+        std::filesystem::remove(tmp);
     }
 
     const gpu::Facts f4090 = make_4090_facts();

@@ -3,9 +3,17 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
 #include "kernels/moe/nvfp4_decode.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
 #include "nn/nn_internal.h"
 
 #include <algorithm>

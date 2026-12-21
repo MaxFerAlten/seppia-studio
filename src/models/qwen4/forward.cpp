@@ -6,16 +6,44 @@
 #include "core/math.h"
 #include "core/log.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/blas_hip/blas.h"
+#else
 #include "kernels/blas/blas.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/gdn_hip/gdn.h"
+#else
 #include "kernels/gdn/gdn.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/moe.h"
+#else
 #include "kernels/moe/moe.h"
+#endif
 #include "kernels/moe/nvfp4_decode.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/norm_hip/norm.h"
+#else
 #include "kernels/norm/norm.h"
+#endif
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/rope_hip/rope.h"
+#else
 #include "kernels/rope/rope.h"
+#endif
 #include "models/common/spec/suffix.h"
 #include "models/qwen4/kernels.h"
 

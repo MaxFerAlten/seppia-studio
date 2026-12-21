@@ -6,7 +6,11 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
+#endif
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 

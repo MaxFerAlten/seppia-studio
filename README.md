@@ -7,11 +7,29 @@
 </p>
 
 <h3 align="center">
-One of the fastest LLM inference engines in the world — bare-metal C++20 &amp; CUDA, zero runtime dependencies.
+One of the fastest LLM inference engines in the world — bare-metal C++20 &amp; CUDA, zero runtime dependencies.<br/>
+<sub>Experimental AMD HIP/ROCm backend — verified on RDNA3 (gfx1100) and Strix Halo (gfx1151)</sub>
 </h3>
 
 <p align="center">
-| <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#seppia-serve"><b>Serve &amp; UI</b></a> | <a href="#concurrency"><b>Concurrency</b></a> | <a href="#kv-cache-quantization--l1l2l3-tiering"><b>KV Cache</b></a> | <a href="#quickstart"><b>Quickstart</b></a> | <a href="#build"><b>Build</b></a> | <a href="docs/CLI.md"><b>CLI</b></a> | <a href="#license"><b>License</b></a> |
+| <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#seppia-serve"><b>Serve &amp; UI</b></a> | <a href="#concurrency"><b>Concurrency</b></a> | <a href="#kv-cache-quantization--l1l2l3-tiering"><b>KV Cache</b></a> | <a href="#quickstart"><b>Quickstart</b></a> | <a href="#build"><b>Build</b></a> | <a href="docs/CLI.md"><b>CLI</b></a> | <a href="docs/HIP.md"><b>HIP/ROCm</b></a> | <a href="#license"><b>License</b></a> |
+</p>
+
+---
+
+> [!WARNING]
+> **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
+
+> [!NOTE]
+> **AMD HIP/ROCm backend (experimental):** this tree carries an **AMD HIP/ROCm** backend
+> for **RDNA3** (`gfx1100`, e.g. RX 7900 XTX) and **Strix Halo** (`gfx1151`), verified end
+> to end on ROCm 7.2.4, plus the mistral5 (NemoChonk-Nano-95B-A7B) family port — validated
+> three ways against reference engines with paired per-token PPL parity within kernel
+> rounding noise. On `gfx1100`, 512k context and loop T=2 run; native MTP speculative
+> decode reaches ~93 tok/s on short contexts vs ~61 plain, and ~75 tok/s at a 36k prompt
+> vs ~52 (see [docs/HIP.md](docs/HIP.md)). Not ported on HIP yet: upstream's evolved
+> qwen4 PLE/HC paths, Inkling-2, SealKV, GPU vision, and IQ1/IQ2/IQ3 quantization.
+> This tree is not affiliated with or endorsed by Sfumato AI.
 </p>
 
 <p align="center">
@@ -19,7 +37,15 @@ One of the fastest LLM inference engines in the world — bare-metal C++20 &amp;
   <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="300">
 </p>
 
-`seppia` is a single-binary C++20/CUDA LLM inference engine — no Python, no PyTorch, no external runtime stack, verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
+`seppia` is a single-binary C++20/CUDA LLM inference engine — no Python, no PyTorch, no external runtime stack, verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela). This tree additionally carries an experimental AMD HIP/ROCm backend and the mistral5 family port.
+
+**HIP/ROCm hardware**
+
+- **Tested:** RDNA3 `gfx1100` (RX 7900 XTX, 24 GiB) and Strix Halo `gfx1151` (unified-memory APU), ROCm 7.2.4, Linux.
+- **Expected to work, untested:** RDNA4 `gfx1200`/`gfx1201` and other RDNA3 SKUs (`gfx1101`/`gfx1102`).
+- **Not supported:** RDNA2 and older AMD (no WMMA), CDNA. The CUDA path is upstream's, unchanged.
+
+**Build & run** and the full ported/limitations matrix: [docs/HIP.md](docs/HIP.md).
 
 - **Supported Model Families:**
   - **Qwen4** ([`Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) — NVFP4, FP8, GGUF, Safetensors, EXL3; MTP, DFlash2, Vision)
@@ -208,8 +234,28 @@ cmake --workflow --preset cpu-tests                     # zero-GPU unit & serve 
 
 Docs: [CLI Reference](docs/CLI.md) · [Design](DESIGN.md) · [Modules](docs/MODULES.md) · [Batched Decode](docs/specs/batched_decode.md) · [SealKV](docs/sealkv.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md)
 
+### AMD HIP/ROCm (this tree)
+
+```bash
+export ROCM_PATH=/opt/rocm                                      # your ROCm root
+cmake --preset gfx1100 && cmake --build --preset gfx1100 -j     # RDNA3 (verified) -> ./build/gfx1100/seppia
+cmake --preset gfx1200 && cmake --build --preset gfx1200 -j     # RDNA4 (untested) -> ./build/gfx1200/seppia
+cmake --preset gfx1201 && cmake --build --preset gfx1201 -j     # RDNA4 (untested) -> ./build/gfx1201/seppia
+```
+
+The HIP build needs the ROCm HIP runtime and `hipBLASLt`; the installed ROCm must list the
+target architecture (`rocminfo`). For other RDNA3 SKUs (`gfx1101`/`gfx1102`), copy a preset
+and change `CMAKE_HIP_ARCHITECTURES` (and `binaryDir`). Ported features, limitations, and
+benchmarks are in [docs/HIP.md](docs/HIP.md).
+
+CLI subcommands: `seppia serve`, `seppia bench`, `seppia ppl`, `seppia validate`, `seppia warmup`, `seppia suffix-build`, and `seppia doctor` (`--json`). Run `seppia <cmd> --help` for quantization, KV parking, NVMe spill, and vision streaming flags.
+
+Cross-engine perplexity: [`benchmark/ppl_compare.py`](benchmark/ppl_compare.py) scores one shared corpus through `seppia ppl` and ds4-studio's `--perplexity-file` with identical methodology (32-token unscored prefix, full-context teacher forcing, no sliding window); [`benchmark/ppl_token_diff.py`](benchmark/ppl_token_diff.py) pairs the per-token NLL dumps (`seppia ppl --dump-nll`) across engines to separate kernel rounding noise from systematic bias. See `python3 benchmark/ppl_compare.py --help`.
+
+Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md) · [HIP/ROCm Port](docs/HIP.md)
+
 <details>
-<summary><strong>References &amp; Credits</strong></summary>
+<summary><strong>References &amp; Credits</summary>
 
 - **Models & Drafters:** [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) · [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) · [tela](https://github.com/sfumato-ai/tela)
 - **Kernels & Systems:** [SealKV](https://arxiv.org/abs/2612.02036) · [TurboQuant](https://arxiv.org/abs/2504.19874) · [FlashAttention-2/3](https://arxiv.org/abs/2407.08608) · [Gated DeltaNet](https://arxiv.org/abs/2412.06464) · [Hyper-Connections](https://arxiv.org/abs/2409.19606) · [DFlash](https://arxiv.org/abs/2602.06036) · [SuffixDecoding](https://arxiv.org/abs/2411.04975) · [CUTLASS](https://github.com/NVIDIA/cutlass) · [Marlin](https://arxiv.org/abs/2408.11743) · [XGrammar](https://github.com/mlc-ai/xgrammar) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [Strata](https://github.com/Niko1221/Strata) · [vLLM](https://github.com/vllm-project/vllm) · [SGLang](https://github.com/sgl-project/sglang)

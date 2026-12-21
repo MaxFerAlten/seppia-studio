@@ -3,8 +3,16 @@
 #include "core/arena.h"
 #include "core/convert.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/blas_hip/blas.h"
+#else
 #include "kernels/blas/blas.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
 #include "models/inkling2/arch.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"

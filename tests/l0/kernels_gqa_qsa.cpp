@@ -1,5 +1,9 @@
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
+#endif
 #include "l0_common.h"
 #include "seppia/kv.h"
 

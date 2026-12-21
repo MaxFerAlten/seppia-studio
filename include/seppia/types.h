@@ -9,13 +9,24 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(SEPPIA_HIP_BACKEND) && SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#else
 struct CUstream_st;
+#endif
 
 namespace seppia {
 
 inline constexpr std::string_view k_version = "0.8.2";
 
+#if defined(SEPPIA_HIP_BACKEND) && SEPPIA_HIP_BACKEND
+// HIP backend builds: the engine seam carries a HIP stream
+// (core/hip/stream.h OwnedStream::get() -> hipStream_t). CUDA builds keep the
+// opaque CUstream_st* forward declaration above.
+using Stream = hipStream_t;
+#else
 using Stream = CUstream_st*;
+#endif
 
 struct HostMemInfo {
     std::size_t total_bytes = 0;

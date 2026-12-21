@@ -7,7 +7,14 @@
 #include "models/common/model.h"
 #include "models/common/registry.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaSetDevice hipSetDevice
+#define cudaDeviceSetLimit hipDeviceSetLimit
+#define cudaLimitStackSize hipLimitStackSize
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>

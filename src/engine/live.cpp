@@ -21,13 +21,29 @@
 #include "models/common/spec/policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
+#include "models/mistral5/mistral5.h"
 #include "models/nemochonk/nemochonk.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4/qwen4.h"
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaSetDevice hipSetDevice
+#define cudaDeviceSetLimit hipDeviceSetLimit
+#define cudaLimitStackSize hipLimitStackSize
+#define cudaEventDisableTiming hipEventDisableTiming
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemGetInfo hipMemGetInfo
+#define cudaGetLastError hipGetLastError
+#define cudaSuccess hipSuccess
+#define cudaMalloc hipMalloc
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -54,6 +70,7 @@ void register_builtin_models() {
         models::inkling2::register_family();
         models::qwen35::register_family();
         models::qwen4::register_family();
+        models::mistral5::register_family();
         models::deepseek::register_family();
         models::nemochonk::register_family();
     });

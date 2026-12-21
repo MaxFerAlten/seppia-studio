@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 project(seppia LANGUAGES C CXX)
 
 option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
+option(SEPPIA_ENABLE_HIP "Build HIP backend skeleton for AMD ROCm (fork: RDNA3/RDNA4 port)" OFF)
 option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
 option(SEPPIA_BUILD_CLI "Build Seppia CLI binary" ON)
 option(SEPPIA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Seppia targets" OFF)
@@ -34,6 +35,64 @@ if(SEPPIA_ENABLE_CUDA)
   if(_seppia_120a_archs AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
     set(SEPPIA_HAS_SM120A_ENABLED ON)
   endif()
+endif()
+
+if(SEPPIA_ENABLE_HIP)
+  # ROCm layout discovery — no hardcoded toolchain paths in presets/CI:
+  #  - standard env var ROCM_PATH (set by ROCm packages / setenv.sh; /opt/rocm);
+  #  - ROCm 7.2+ moved compiler + runtime libs into a versioned "core"
+  #    component ($ROCM_PATH/core-X.Y, alternatives-managed via
+  #    $ROCM_PATH/core); classic layouts (<= 7.1) keep everything under
+  #    $ROCM_PATH directly. Both are covered below.
+  # An explicit -DCMAKE_PREFIX_PATH / -DCMAKE_HIP_COMPILER always wins.
+  if(NOT DEFINED CMAKE_PREFIX_PATH AND DEFINED ENV{ROCM_PATH})
+    if(EXISTS "$ENV{ROCM_PATH}/core/lib/cmake/hip")
+      list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}/core")
+    else()
+      list(APPEND CMAKE_PREFIX_PATH "$ENV{ROCM_PATH}")
+    endif()
+  endif()
+  if(NOT DEFINED CMAKE_PROGRAM_PATH AND DEFINED ENV{ROCM_PATH})
+    # HIP compiler search paths (hipcc / amdclang++) for both layouts.
+    if(EXISTS "$ENV{ROCM_PATH}/core/bin")
+      list(APPEND CMAKE_PROGRAM_PATH "$ENV{ROCM_PATH}/core/bin")
+    endif()
+    if(EXISTS "$ENV{ROCM_PATH}/bin")
+      list(APPEND CMAKE_PROGRAM_PATH "$ENV{ROCM_PATH}/bin")
+    endif()
+  endif()
+  enable_language(HIP)
+  set(CMAKE_HIP_STANDARD 20)
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
+  set(CMAKE_HIP_EXTENSIONS OFF)
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES gfx1100)
+  endif()
+  find_package(hip REQUIRED)
+  # blas_hip needs hipBLASLt — the ROCm mirror of CUDA's cublasLt (which the
+  # CUDA seppia_kernels_blas links as CUDA::cublasLt). The package ships the
+  # roc::hipblaslt imported target; $ROCM_PATH/core is already on
+  # CMAKE_PREFIX_PATH via the discovery block above.
+  find_package(hipblaslt REQUIRED)
+  # ROCm's hip-config-amd.cmake appends SHELL:-x hip and
+  # --offload-arch=<gfx> to hip::device's INTERFACE_COMPILE_OPTIONS, gated on
+  # COMPILE_LANGUAGE:CXX. The *_hip libraries carry no HIP-device CXX sources
+  # (their .hip units get -x hip and the arch from CMake's HIP rules, not from
+  # the interface — verified in build.make), so nothing hit this before;
+  # host-only CXX TUs that link the HIP stack (L0 tests, P3.1, loop_hip host
+  # helpers) receive the flags and fail on compilers that don't know them (the
+  # project CXX compiler is g++). Strip them from the imported target's
+  # interface options: host TUs compile as plain C++.
+  get_property(_hip_device_opts TARGET hip::device PROPERTY INTERFACE_COMPILE_OPTIONS)
+  if(_hip_device_opts)
+    # hip-config quoted-expands its ARGN list, so the values store as
+    # 2-element lists for "-x hip" and single genexes for --offload-arch.
+    # Drop only the genex fragments that target CXX host compilation.
+    list(FILTER _hip_device_opts EXCLUDE REGEX "COMPILE_LANGUAGE:CXX>:SHELL:-x( hip)?$|^hip>$|COMPILE_LANGUAGE:CXX>:SHELL:--offload-arch=")
+    set_property(TARGET hip::device PROPERTY INTERFACE_COMPILE_OPTIONS "${_hip_device_opts}")
+  endif()
+  set(SEPPIA_HIP_PRESET "rdna3_24gb" CACHE STRING
+      "Serving preset name for the HIP backend (P1.1 placeholder; runtime profile lands later)")
 endif()
 
 if(MSVC)
@@ -165,6 +224,9 @@ macro(seppia_library name dir)
   if(SEPPIA_ENABLE_CUDA)
     list(APPEND _seppia_patterns "${PROJECT_SOURCE_DIR}/${dir}/*.cu")
   endif()
+  if(SEPPIA_ENABLE_HIP)
+    list(APPEND _seppia_patterns "${PROJECT_SOURCE_DIR}/${dir}/*.hip")
+  endif()
   file(GLOB _seppia_glob_sources CONFIGURE_DEPENDS ${_seppia_patterns})
   if(_seppia_glob_sources)
     seppia_static_library(${name} ${_seppia_glob_sources})
@@ -254,6 +316,22 @@ seppia_static_library(seppia_lora_host
 target_link_libraries(seppia_lora_host PUBLIC seppia_core_host)
 target_link_libraries(seppia_lora_host PRIVATE nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_mistral5_host
+  src/models/mistral5/arch.cpp
+  src/models/mistral5/probe.cpp
+  src/models/mistral5/prompt_format.cpp
+)
+target_link_libraries(seppia_model_mistral5_host PUBLIC seppia_core_host seppia_text)
+target_link_libraries(seppia_model_mistral5_host PRIVATE nlohmann_json::nlohmann_json)
+
+# Qwen4 loop adapter loader (strata_dual_coda_loop_v1): host-only FP32 pre-fold,
+# built from the existing core/host safetensors reader. Device upload lands with the
+# forward-graph wiring phase, so this target stays backend-neutral.
+seppia_static_library(seppia_loop_adapter_host
+  src/models/qwen4/loop_adapter.cpp
+)
+target_link_libraries(seppia_loop_adapter_host PUBLIC seppia_core_host)
+
 seppia_static_library(seppia_models_common_host
   src/models/common/dflash2/config.cpp
   src/models/common/elastic_vmm_host.cpp
@@ -336,6 +414,7 @@ target_link_libraries(seppia_models_registry_host PRIVATE
   seppia_model_qwen4_host
   seppia_model_deepseek_host
   seppia_model_nemochonk_host
+  seppia_model_mistral5_host
   nlohmann_json::nlohmann_json
 )
 
@@ -368,6 +447,7 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_model_qwen4_host
   seppia_model_deepseek_host
   seppia_model_nemochonk_host
+  seppia_model_mistral5_host
   seppia_weights
 )
 
@@ -443,6 +523,203 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQU
   )
   target_sources(seppia_serve PRIVATE "${WEB_UI_H}" "${ADMIN_UI_H}" "${WEB_I18N_H}")
   target_include_directories(seppia_serve PRIVATE "${CMAKE_BINARY_DIR}/generated")
+endif()
+
+if(SEPPIA_ENABLE_HIP)
+  seppia_library(seppia_core_hip src/core/hip)
+  seppia_link(seppia_core_hip PUBLIC seppia_core_host hip::device)
+  target_compile_definitions(seppia_core_hip PRIVATE SEPPIA_HIP_PRESET="${SEPPIA_HIP_PRESET}")
+  seppia_library(seppia_gpu_hip src/gpu/hip)
+  seppia_link(seppia_gpu_hip PUBLIC seppia_gpu_host seppia_core_hip hip::device)
+  seppia_library(seppia_kernels_blas_hip src/kernels/blas_hip)
+  # roc::hipblaslt mirrors the CUDA block's CUDA::cublasLt on seppia_kernels_blas:
+  # blas.hip run_gemm calls the hipBLASLt API (symbols stay undefined in the
+  # static lib until an executable links them).
+  seppia_link(seppia_kernels_blas_hip PUBLIC seppia_core_hip hip::device roc::hipblaslt)
+  # Same seam define as the other kernel libs: blas.h/blas.hip use seppia::Stream;
+  # without it this TU would mangle CUstream_st* while every other HIP TU sees
+  # hipStream_t (undefined reference at the phase-3 engine link).
+  target_compile_definitions(seppia_kernels_blas_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P1.2 test gate: facts probe executable (attribute queries only, no allocations).
+  if(NOT WIN32)
+    add_executable(hip_facts_probe tools/hip_facts_probe.hip)
+    target_include_directories(hip_facts_probe PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${PROJECT_SOURCE_DIR}/src
+    )
+    target_link_libraries(hip_facts_probe PRIVATE seppia_gpu_hip)
+    seppia_apply_warnings(hip_facts_probe)
+  endif()
+
+  # Phase-2 kernel mirrors (hipify-perl output + fix-ups; see tools/hipify_bulk.sh).
+  # SEPPIA_HIP_BACKEND makes the shared seam (include/seppia/types.h) resolve
+  # seppia::Stream to hipStream_t in HIP builds (CUDA builds keep CUstream_st*).
+  seppia_library(seppia_kernels_common_hip src/kernels/common_hip)
+  seppia_link(seppia_kernels_common_hip PUBLIC seppia_core_hip)
+  target_compile_definitions(seppia_kernels_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+  foreach(_klib dense_hip moe_hip control_hip attn_hip head_hip norm_hip rope_hip gdn_hip
+                 loop_hip)
+    seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
+    seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common_hip seppia_core_hip)
+    target_compile_definitions(seppia_kernels_${_klib} PUBLIC SEPPIA_HIP_BACKEND=1)
+  endforeach()
+  # Phase-3 gdn WMMA port: enable the chunked-prefill tensor-core path
+  # (head_dim==128) for the gdn kernel library only. Other kernels keep their
+  # TC paths gated off (SEPPIA_HIP_ENABLE_TC undefined there).
+  target_compile_definitions(seppia_kernels_gdn_hip PRIVATE SEPPIA_HIP_ENABLE_TC=1)
+
+  # --- P3.2: HIP application layer (engine / model / CLI) ------------------
+  # Mirrors the CUDA block below; added incrementally as each layer is ported so
+  # configure stays green at every step. P3.2a = engine glue, P3.2b = nn, P3.2c =
+  # qwen4 model (stage 1: host seams; stage 2: qwen4_kernels hip port). The CLI
+  # executable + tier_hip + dflash2 land in P3.2d. SEPPIA_BUILD_CLI stays OFF
+  # until the seppia target links.
+
+  # P3.2a: engine HIP glue (static library). The evolved upstream engine
+  # (live.cpp, validate.cpp — CUDA-only under seppia_engine_cuda) compiles
+  # here under SEPPIA_HIP_BACKEND=1 through the cuda->hip shim seams; the
+  # superseded engine/hip live/session/validate mirrors are retired.
+  # edit_hip.cpp provides the HIP edit::load (engine_host carries the family
+  # host libraries: edit::parse + register_family symbols). SEPPIA_HIP_BACKEND=1
+  # makes the shared seam (include/seppia/types.h) resolve seppia::Stream to
+  # hipStream_t for these TUs, matching the kernel libs.
+  seppia_static_library(seppia_engine_hip
+    src/engine/hip/edit_hip.cpp
+    src/engine/live.cpp
+    src/engine/validate.cpp
+  )
+  seppia_link(seppia_engine_hip PUBLIC
+    seppia_engine_host
+    seppia_gpu_hip
+    seppia_core_hip
+    seppia_tier_hip
+    seppia_models_common_hip
+    seppia_model_qwen4_hip
+    seppia_model_mistral5_hip
+  )
+  target_compile_definitions(seppia_engine_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2b: nn layer HIP mirror. Same src/nn/*.cpp sources as the CUDA seppia_nn,
+  # compiled with SEPPIA_HIP_BACKEND=1 against the *_hip kernel libs. The seams
+  # inside src/nn (seppia/bf16.h, seppia::Stream, kernels/X -> kernels/X_hip,
+  # #ifdef-gated runtime APIs) let these shared sources build on both backends;
+  # the CUDA path is untouched (#else branches). Link list mirrors the CUDA
+  # seppia_nn block. model_qwen4_hip (P3.2c) links this.
+  seppia_library(seppia_nn_hip src/nn)
+  seppia_link(seppia_nn_hip PUBLIC
+    seppia_kernels_norm_hip
+    seppia_kernels_rope_hip
+    seppia_kernels_dense_hip
+    seppia_kernels_blas_hip
+    seppia_kernels_attn_hip
+    seppia_kernels_moe_hip
+    seppia_kernels_head_hip
+    seppia_core_hip
+  )
+  target_compile_definitions(seppia_nn_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2d: models/common HIP mirror. Stands in for the unported CUDA
+  # seppia_models_common: vision/host.cpp (streamed vision-tower weight
+  # staging, #ifdef-seamed for both backends). The edit::load HIP shim moved
+  # to src/engine/hip/edit_hip.cpp (lint: common stays model-agnostic; only
+  # engine/hip consumes edit::load). dflash2 stays out: its only closure
+  # entry was draft::make, gated in engine/hip/live.cpp.
+  seppia_static_library(seppia_models_common_hip
+    src/models/common/vision/host.cpp
+    src/models/common/dflash2_topk_hip.hip
+  )
+  seppia_link(seppia_models_common_hip PUBLIC seppia_core_hip seppia_models_common_host)
+  target_compile_definitions(seppia_models_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2d: tier HIP mirror (KV parking). Port of tier/cuda (make.cpp /
+  # host_ram.cpp / internal.h): the CudaDisk wrapper becomes HipDisk over the
+  # portable tier/host disk store; the cuda:: helpers resolve via core/hip.
+  seppia_library(seppia_tier_hip src/tier/hip)
+  seppia_link(seppia_tier_hip PUBLIC seppia_tier_host seppia_core_hip)
+  target_compile_definitions(seppia_tier_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2c: qwen4 model HIP mirror. Same shared sources as the CUDA
+  # seppia_model_qwen4 (qwen4/forward/load/spec/batch/state + mtp/*), with
+  # qwen4_kernels.hip as the HIP port of the qwen4 kernel layer. The PLE/HC
+  # family kernels stay CUDA-only until their HIP ports land. The vision tower
+  # is text-only gated on HIP (no vision.cpp in the upstream layout).
+  # The seams inside the sources (seppia/bf16.h, seppia::Stream, kernels/X ->
+  # kernels/X_hip, the cuda::->hip:: namespace alias, #ifdef-gated runtime APIs)
+  # let these shared sources build on both backends; the CUDA path is untouched
+  # (#else branches). Link list mirrors the CUDA block: gdn + control kernels
+  # are listed explicitly because nn does not carry them (same as CUDA
+  # seppia_nn); models_common_host (registry/qcache/suffix/nvfp4_reorder/
+  # dflash2_host) + models_common_hip stand in for the unported
+  # seppia_models_common GPU lib.
+  # Static-lib stage: the final executable link lands with the CLI (P3.2d).
+  seppia_static_library(seppia_model_qwen4_hip
+    src/models/qwen4/qwen4.cpp
+    src/models/qwen4/forward.cpp
+    src/models/qwen4/load.cpp
+    src/models/qwen4/spec.cpp
+    src/models/qwen4/batch.cpp
+    src/models/qwen4/state.cpp
+    src/models/qwen4/mtp/forward.cpp
+    src/models/qwen4/mtp/load.cpp
+    src/models/qwen4/mtp/slots.cpp
+    src/models/qwen4/qwen4_kernels.hip
+  )
+  seppia_link(seppia_model_qwen4_hip PUBLIC
+    seppia_model_qwen4_host
+    seppia_models_common_host
+    seppia_models_common_hip
+    seppia_nn_hip
+    seppia_kernels_gdn_hip
+    seppia_kernels_control_hip
+    seppia_kernels_loop_hip
+    seppia_loop_adapter_host
+  )
+  target_compile_definitions(seppia_model_qwen4_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  seppia_static_library(seppia_model_mistral5_hip
+    src/models/mistral5/forward.cpp
+    src/models/mistral5/load.cpp
+    src/models/mistral5/mistral5.cpp
+    src/models/mistral5/kernels/m5.hip
+  )
+  seppia_link(seppia_model_mistral5_hip PUBLIC
+    seppia_model_mistral5_host
+    seppia_models_common_host
+    seppia_nn_hip
+  )
+  target_compile_definitions(seppia_model_mistral5_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  # P3.2d: CLI executable mirror of the CUDA block below. The cli/*.cpp sources
+  # are backend-neutral (they compiled unmodified on the HIP link probe); the
+  # link closure rides on seppia_engine_hip (which now carries tier_hip +
+  # models_common_hip + model_qwen4_hip).
+  if(SEPPIA_BUILD_CLI)
+    file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
+    if(_seppia_cli_sources)
+      add_executable(seppia ${_seppia_cli_sources})
+      target_include_directories(seppia PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      target_link_libraries(seppia PRIVATE
+        seppia_serve
+        seppia_text
+        seppia_image
+        seppia_engine_hip
+      )
+      if(WIN32)
+        target_link_libraries(seppia PRIVATE ws2_32)
+      elseif(UNIX AND NOT APPLE)
+        set_target_properties(seppia PROPERTIES
+          BUILD_RPATH "$ORIGIN"
+          INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
+        )
+      endif()
+      seppia_apply_warnings(seppia)
+      install(TARGETS seppia RUNTIME DESTINATION bin)
+    endif()
+  endif()
 endif()
 
 if(SEPPIA_ENABLE_CUDA)
@@ -750,6 +1027,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_lora
     seppia_kernels_gdn
     seppia_kernels_control
+    seppia_loop_adapter_host
   )
 
   seppia_static_library(seppia_model_qwen4
@@ -947,6 +1225,8 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
+  # Loop adapter loader (L1 phase): host-only, path from argv, see tests/l0/loop_adapter_load.cpp.
+  seppia_add_test(l0 loop_adapter_load tests/l0/loop_adapter_load.cpp seppia_loop_adapter_host)
   if(SEPPIA_ENABLE_CUDA)
     set(_seppia_rm_models_common seppia_models_common)
   else()
@@ -1309,5 +1589,72 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_vision tests/l1/model_vision.cpp seppia_engine_cuda seppia_image)
     seppia_add_test(l1 model_router_hotswap tests/l1/model_router_hotswap.cpp seppia_serve seppia_engine_cuda)
     seppia_add_test(l1 serve_admin_gpu tests/l1/serve_admin_gpu.cpp seppia_serve seppia_engine_cuda httplib::httplib nlohmann_json::nlohmann_json)
+  endif()
+
+  if(SEPPIA_ENABLE_HIP)
+    # HIP L0 smokes (P3.1): first wave — moe experts + moe cache. Same test
+    # names as the CUDA registrations above (only one backend is active per
+    # config, so no collisions). SEPPIA_HIP_BACKEND=1 reaches the test TU via
+    # the PUBLIC compile definition on seppia_kernels_moe_hip (types.h seam);
+    # tests/l0/hip_compat stands in for the transitive <cuda_*.h> includes in
+    # the production nn/ headers. graph_avg_us (CUDA graphs) is excluded on
+    # HIP builds — not needed by this wave.
+    seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp
+                    seppia_kernels_moe_hip seppia_gpu_hip seppia_models_common_host)
+    # Phase 3B: generic wgemm body (AMD WMMA port) — small hand-routed shapes
+    # that fit alongside a live engine (the moe_experts prefill section needs
+    # several hundred MB -> strata window).
+    seppia_add_test(l0 kernels_wgemm tests/l0/kernels_wgemm.cpp
+                    seppia_kernels_moe_hip seppia_gpu_hip seppia_models_common_host)
+    # Phase 3C: QSA score TC kernels (AMD WMMA port) — small contexts, runs
+    # alongside a live engine.
+    seppia_add_test(l0 kernels_qsa_tc tests/l0/kernels_qsa_tc.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    # Phase 3C: GQA prefill dense TC kernel (AMD WMMA port) — dense schedule
+    # only (sparse/seal fail loud until phase 4), bf16+fp8 KV.
+    seppia_add_test(l0 kernels_gqa_pf tests/l0/kernels_gqa_pf.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    # Phase 3C (D0a): GQA decode scalar kernel (Qwen4 GQA family) — the path
+    # the HIP interim routing (D0b) funnels every decode through until the AMD
+    # WMMA TC ports land; dense/sparse/splits/fp8/empty-set edges, small
+    # contexts, runs alongside a live engine.
+    seppia_add_test(l0 kernels_gqa_dec tests/l0/kernels_gqa_dec.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp
+                    seppia_kernels_moe_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp
+                    seppia_kernels_gdn_hip seppia_gpu_hip)
+    # L4: CrossPassMixer (full-width RMSNorm 8192 + rank-56 low-rank delta).
+    seppia_add_test(l0 kernels_loop_mixer tests/l0/kernels_loop_mixer.cpp
+                    seppia_kernels_loop_hip seppia_gpu_hip)
+    # L3: LoRA apply (x -> rank -> y) + coda cd_omega sticky-flag scale.
+    seppia_add_test(l0 kernels_loop_lora tests/l0/kernels_loop_lora.cpp
+                    seppia_kernels_loop_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp
+                    seppia_kernels_dense_hip seppia_gpu_hip seppia_models_common_host)
+    seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_attn_prefill tests/l0/kernels_attn_prefill.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_gqa_qsa tests/l0/kernels_gqa_qsa.cpp
+                    seppia_kernels_attn_hip seppia_gpu_hip)
+    seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp
+                    seppia_kernels_dense_hip seppia_kernels_moe_hip seppia_kernels_attn_hip
+                    seppia_gpu_hip seppia_models_common_host)
+    seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp
+                    seppia_kernels_head_hip seppia_kernels_dense_hip seppia_gpu_hip)
+    # Part A step 2: dflash2 topk_merge HIP port (MTP gemv_topk fold stage).
+    seppia_add_test(l0 dflash2_topk tests/l0/dflash2_topk.cpp
+                    seppia_models_common_hip seppia_gpu_hip)
+    foreach(_t kernels_moe_experts kernels_wgemm kernels_qsa_tc kernels_gqa_pf kernels_gqa_dec
+               kernels_moe_cache kernels_gdn kernels_loop_mixer kernels_loop_lora kernels_dense_gemv
+               kernels_attn_decode kernels_attn_lb
+               kernels_attn_prefill kernels_gqa_qsa kernels_bitlock kernels_pruned_unembed
+               dflash2_topk)
+      target_include_directories(test_${_t} PRIVATE
+                                 "${PROJECT_SOURCE_DIR}/tests/l0/hip_compat")
+    endforeach()
   endif()
 endif()

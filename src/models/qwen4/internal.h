@@ -8,13 +8,41 @@
 #include "core/perf.h"
 #include "core/stream.h"
 #include "core/vmm.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/gqa_qsa.h"
+#else
 #include "kernels/attn/gqa_qsa.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/gdn_hip/gdn.h"
+#else
 #include "kernels/gdn/gdn.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/pruned_unembed.h"
+#else
 #include "kernels/head/pruned_unembed.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/cache.h"
+#else
 #include "kernels/moe/cache.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/moe.h"
+#else
 #include "kernels/moe/moe.h"
+#endif
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"

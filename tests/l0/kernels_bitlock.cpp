@@ -1,9 +1,15 @@
 #include "l0_common.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/attn_hip/attn.h"
+#include "kernels/dense_hip/dense.h"
+#include "kernels/moe_hip/moe.h"
+#else
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#endif
 #include "nn/moe.h"
 
 #include <algorithm>

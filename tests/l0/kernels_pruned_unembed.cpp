@@ -2,9 +2,21 @@
 
 #include "core/graph.h"
 #include "core/safetensors.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/pruned_unembed.h"
+#else
 #include "kernels/head/pruned_unembed.h"
+#endif
 #include "models/inkling2/arch.h"
 
 #include <algorithm>

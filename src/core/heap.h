@@ -1,5 +1,14 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+
+#include "core/hip/heap.h"
+namespace seppia {
+namespace cuda = hip;
+}
+
+#else
+
 #include "seppia/types.h"
 
 #include <cstddef>
@@ -111,3 +120,5 @@ class Heap {
 };
 
 }  // namespace seppia::cuda
+
+#endif

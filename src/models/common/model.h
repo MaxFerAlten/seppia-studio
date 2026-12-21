@@ -42,6 +42,7 @@ enum class ArchFamily : uint8_t {
     gemma,
     deepseek,
     nemochonk,
+    mistral5,
 };
 
 inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
@@ -54,6 +55,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
     {"nemochonk", ArchFamily::nemochonk},
+    {"mistral5", ArchFamily::mistral5},
 });
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
@@ -74,6 +76,9 @@ struct RuntimeConfig {
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
+    std::optional<std::filesystem::path> loop_adapter_path;
+    int loop_passes = 1;
+    std::string loop_coda_profile = "universal";
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};

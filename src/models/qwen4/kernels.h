@@ -2,8 +2,16 @@
 
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
 #include "models/common/hybrid.h"
 #include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"

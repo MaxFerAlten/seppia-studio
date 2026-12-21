@@ -5,7 +5,9 @@
 #include "nn/norm.h"
 #include "seppia/gpu_facts.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_runtime_api.h>
+#endif
 
 #include <cstdint>
 

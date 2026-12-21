@@ -1,0 +1,48 @@
+#include "core/hip/arena.h"
+
+#include "core/hip/check.h"
+
+#include <hip/hip_runtime.h>
+
+#include <utility>
+
+namespace seppia::hip {
+
+Arena::Arena(std::size_t bytes) { resize(bytes); }
+
+Arena::~Arena() noexcept { release(); }
+
+Arena::Arena(Arena&& other) noexcept
+    : base_(std::exchange(other.base_, nullptr)),
+      capacity_bytes_(std::exchange(other.capacity_bytes_, 0)) {}
+
+Arena& Arena::operator=(Arena&& other) noexcept {
+    if (this != &other) {
+        release();
+        base_ = std::exchange(other.base_, nullptr);
+        capacity_bytes_ = std::exchange(other.capacity_bytes_, 0);
+    }
+    return *this;
+}
+
+void Arena::resize(std::size_t bytes) {
+    if (bytes == capacity_bytes_) return;
+    release();
+    if (bytes == 0) return;
+    void* ptr = nullptr;
+    HIP_CHECK(hipMalloc(&ptr, bytes));
+    base_ = static_cast<std::byte*>(ptr);
+    capacity_bytes_ = bytes;
+}
+
+void Arena::resize(const layout::Placement& placement) { resize(placement.total_bytes); }
+
+void Arena::release() noexcept {
+    if (base_ != nullptr) {
+        (void)hipFree(base_);
+        base_ = nullptr;
+    }
+    capacity_bytes_ = 0;
+}
+
+}  // namespace seppia::hip

@@ -393,6 +393,9 @@ struct Options {
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<LoraAdapterSpec> loras;
+    std::optional<std::filesystem::path> loop_adapter_path;
+    int loop_passes = 1;
+    std::string loop_coda = "universal";
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool strict_fastpath = false;
