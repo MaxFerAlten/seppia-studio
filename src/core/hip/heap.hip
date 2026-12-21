@@ -3,6 +3,7 @@
 #include "core/hip/check.h"
 #include "core/host/math.h"
 #include "core/host/os.h"
+#include "core/host/perf.h"
 
 #include <hip/hip_runtime.h>
 
@@ -50,16 +51,26 @@ hipMemGenericAllocationHandle_t map_chunk(std::uintptr_t addr, std::size_t bytes
         }
         check_hip(r, "hipMemMap");
     }
-    hipMemAccessDesc access{};
-    access.location = prop.location;
-    access.flags = hipMemAccessFlagsProtReadWrite;
-    r = hipMemSetAccess(reinterpret_cast<void*>(addr), bytes, &access, 1);
-    if (r != hipSuccess) {
-        (void)hipMemUnmap(reinterpret_cast<void*>(addr), bytes);
-        (void)hipMemRelease(handle);
-        check_hip(r, "hipMemSetAccess");
-    }
     return handle;
+}
+
+hipError_t set_access(std::uintptr_t addr, std::size_t bytes, int device) noexcept {
+    hipMemAccessDesc access{};
+    access.location = make_prop(device).location;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    return hipMemSetAccess(reinterpret_cast<void*>(addr), bytes, &access, 1);
+}
+
+void grant_access(std::uintptr_t base, std::size_t from_bytes, std::size_t to_bytes, int device) {
+    hipError_t r = set_access(base + from_bytes, to_bytes - from_bytes, device);
+    if (r == hipErrorInvalidValue && from_bytes > 0) {
+        // ROCm <= 7.2 hipMemSetAccess sums the reservation's sub-buffers in pointer-set order, not
+        // from ptr: only a range covering every mapped sub-buffer passes.
+        perf::state().note("vmm_access_prefix", "rocm_subbuffer_coverage_bug");
+        (void)hipGetLastError();
+        r = set_access(base, to_bytes, device);
+    }
+    check_hip(r, "hipMemSetAccess");
 }
 
 }  // namespace
@@ -126,6 +137,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     const std::size_t step =
         chunk_bytes > 0 ? math::align_up(chunk_bytes, granularity_bytes_) : (aligned_target - mapped_bytes_);
     const std::size_t prev_chunks = handles_.size();
+    const std::size_t prev_mapped_bytes = mapped_bytes_;
     const std::size_t extra_chunks = math::ceil_div(aligned_target - mapped_bytes_, step);
     handles_.reserve(prev_chunks + extra_chunks);
     chunk_bytes_.reserve(prev_chunks + extra_chunks);
@@ -138,6 +150,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
             chunk_bytes_.push_back(delta);
             mapped_bytes_ += delta;
         }
+        grant_access(base_, prev_mapped_bytes, mapped_bytes_, device_);
     } catch (...) {
         unmap_from(prev_chunks, true);
         throw;
