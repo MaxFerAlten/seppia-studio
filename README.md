@@ -509,6 +509,8 @@ and change `CMAKE_HIP_ARCHITECTURES` (and `binaryDir`). Ported features, limitat
 
 CLI subcommands: `seppia serve`, `seppia bench`, `seppia ppl`, `seppia validate`, `seppia warmup`, `seppia suffix-build`, and `seppia doctor` (`--json`). Run `seppia <cmd> --help` for quantization, KV parking, NVMe spill, and vision streaming flags.
 
+Cross-engine perplexity: [`benchmark/ppl_compare.py`](benchmark/ppl_compare.py) scores one shared corpus through `seppia ppl` and ds4-studio's `--perplexity-file` with identical methodology (32-token unscored prefix, full-context teacher forcing, no sliding window), then reports per-document and overall PPL for both engines on the same host. See `python3 benchmark/ppl_compare.py --help`.
+
 Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [SealKV Benchmarks](docs/sealkv.md) · [Roofline Ceilings](docs/ceilings.md) · [Perf Engineering](docs/PERF_ENGINEERING.md) · [Coding Style](docs/CODING_STYLE.md) · [HIP/ROCm Port](docs/HIP.md)
 
 ---
