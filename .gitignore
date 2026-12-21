@@ -16,3 +16,5 @@ results/*/*.log
 results/S0-01/ingine_draft_shortlist.bin
 .env
 reference/
+Qwen4-35B-A3B/
+logs/
