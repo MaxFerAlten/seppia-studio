@@ -1,5 +1,6 @@
 #include "engine/hip/session.h"
 
+#include "models/mistral5/mistral5.h"
 #include "models/qwen4/qwen4.h"
 
 #include <mutex>
@@ -28,6 +29,7 @@ void register_builtin_models() {
         // ("unsupported model architecture 'inkling2'"); qwen4 is the family
         // supported on the HIP backend. Re-enable once inkling2_hip lands.
         models::qwen4::register_family();
+        models::mistral5::register_family();
     });
 }
 

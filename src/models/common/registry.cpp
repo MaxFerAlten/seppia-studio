@@ -4,6 +4,7 @@
 #include "core/host/parse.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/probe.h"
+#include "models/mistral5/probe.h"
 #include "models/qwen4/probe.h"
 #include "text/chat.h"
 
@@ -130,6 +131,7 @@ std::span<const Family> families() noexcept {
     static const Family k_families[] = {
         inkling2::family(),
         qwen4::family(),
+        mistral5::family(),
         Family{
             .id = ArchFamily::qwen3,
             .name = "qwen3",

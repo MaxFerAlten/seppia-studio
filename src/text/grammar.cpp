@@ -545,6 +545,9 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
         spec = impl_->spec;
 
         try {
+            if (spec.is_inline_tags && spec.has_tool_args) {
+                throw GrammarError("tool_choice enforcement is not supported by this chat dialect");
+            }
             if (spec.is_inline_tags) {
                 const bool has_special_tags =
                     spec.tool_open_token.has_value() && spec.tool_close_token.has_value();

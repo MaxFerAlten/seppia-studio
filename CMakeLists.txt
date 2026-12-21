@@ -74,21 +74,21 @@ if(SEPPIA_ENABLE_HIP)
   # roc::hipblaslt imported target; $ROCM_PATH/core is already on
   # CMAKE_PREFIX_PATH via the discovery block above.
   find_package(hipblaslt REQUIRED)
-  # ROCm's hip-config-amd.cmake appends SHELL:-x hip to hip::device's
-  # INTERFACE_COMPILE_OPTIONS, gated on COMPILE_LANGUAGE:CXX. The *_hip
-  # libraries carry no CXX sources (their .hip units get -x hip from CMake's
-  # HIP rules, not from the interface — verified in build.make), so nothing
-  # hit this before; host-only CXX TUs that link the HIP stack (L0 tests,
-  # P3.1) receive the flag and fail on compilers that don't know -x hip (the
-  # project CXX compiler is g++). Strip it from the imported target's
-  # interface options: host test TUs compile as plain C++.
+  # ROCm's hip-config-amd.cmake appends SHELL:-x hip and
+  # --offload-arch=<gfx> to hip::device's INTERFACE_COMPILE_OPTIONS, gated on
+  # COMPILE_LANGUAGE:CXX. The *_hip libraries carry no HIP-device CXX sources
+  # (their .hip units get -x hip and the arch from CMake's HIP rules, not from
+  # the interface — verified in build.make), so nothing hit this before;
+  # host-only CXX TUs that link the HIP stack (L0 tests, P3.1, loop_hip host
+  # helpers) receive the flags and fail on compilers that don't know them (the
+  # project CXX compiler is g++). Strip them from the imported target's
+  # interface options: host TUs compile as plain C++.
   get_property(_hip_device_opts TARGET hip::device PROPERTY INTERFACE_COMPILE_OPTIONS)
   if(_hip_device_opts)
-    # hip-config quoted-expands its ARGN list, so the value stores as a
-    # 2-element list: "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-x" + "hip>".
-    # Drop both fragments of that genex (only the -x hip one; any
-    # --offload-arch genex a future ROCm adds would survive).
-    list(FILTER _hip_device_opts EXCLUDE REGEX "COMPILE_LANGUAGE:CXX>:SHELL:-x( hip)?$|^hip>$")
+    # hip-config quoted-expands its ARGN list, so the values store as
+    # 2-element lists for "-x hip" and single genexes for --offload-arch.
+    # Drop only the genex fragments that target CXX host compilation.
+    list(FILTER _hip_device_opts EXCLUDE REGEX "COMPILE_LANGUAGE:CXX>:SHELL:-x( hip)?$|^hip>$|COMPILE_LANGUAGE:CXX>:SHELL:--offload-arch=")
     set_property(TARGET hip::device PROPERTY INTERFACE_COMPILE_OPTIONS "${_hip_device_opts}")
   endif()
   set(SEPPIA_HIP_PRESET "rdna3_24gb" CACHE STRING
@@ -254,6 +254,14 @@ seppia_static_library(seppia_model_qwen4_host
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE nlohmann_json::nlohmann_json)
 
+seppia_static_library(seppia_model_mistral5_host
+  src/models/mistral5/arch.cpp
+  src/models/mistral5/probe.cpp
+  src/models/mistral5/prompt_format.cpp
+)
+target_link_libraries(seppia_model_mistral5_host PUBLIC seppia_core_host seppia_text)
+target_link_libraries(seppia_model_mistral5_host PRIVATE nlohmann_json::nlohmann_json)
+
 # Qwen4 loop adapter loader (strata_dual_coda_loop_v1): host-only FP32 pre-fold,
 # built from the existing core/host safetensors reader. Device upload lands with the
 # forward-graph wiring phase, so this target stays backend-neutral.
@@ -270,7 +278,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/suffix.cpp
 )
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_weights seppia_text)
-target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen4_host nlohmann_json::nlohmann_json)
+target_link_libraries(seppia_models_common_host PRIVATE seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_mistral5_host nlohmann_json::nlohmann_json)
 
 seppia_library(seppia_image src/image)
 seppia_link(seppia_image PUBLIC seppia_core_host)
@@ -284,6 +292,7 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_models_common_host
   seppia_model_inkling2_host
   seppia_model_qwen4_host
+  seppia_model_mistral5_host
   seppia_weights
 )
 
@@ -377,6 +386,7 @@ if(SEPPIA_ENABLE_HIP)
     seppia_tier_hip
     seppia_models_common_hip
     seppia_model_qwen4_hip
+    seppia_model_mistral5_hip
   )
   target_compile_definitions(seppia_engine_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
@@ -454,6 +464,19 @@ if(SEPPIA_ENABLE_HIP)
     seppia_loop_adapter_host
   )
   target_compile_definitions(seppia_model_qwen4_hip PUBLIC SEPPIA_HIP_BACKEND=1)
+
+  seppia_static_library(seppia_model_mistral5_hip
+    src/models/mistral5/forward.cpp
+    src/models/mistral5/load.cpp
+    src/models/mistral5/mistral5.cpp
+    src/models/mistral5/kernels/m5.hip
+  )
+  seppia_link(seppia_model_mistral5_hip PUBLIC
+    seppia_model_mistral5_host
+    seppia_models_common_host
+    seppia_nn_hip
+  )
+  target_compile_definitions(seppia_model_mistral5_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
   # P3.2d: CLI executable mirror of the CUDA block below. The cli/*.cpp sources
   # are backend-neutral (they compiled unmodified on the HIP link probe); the

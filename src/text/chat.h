@@ -62,6 +62,7 @@ struct ChatDialect {
     std::string_view think_close;
     std::string_view tool_open;
     std::string_view tool_close;
+    std::string_view tool_args;
 
     std::array<std::string_view, 5> required_stops{};
     std::array<std::string_view, 2> optional_stops{};
@@ -69,6 +70,9 @@ struct ChatDialect {
 
     std::string_view image_placeholder;
     int32_t fallback_image_placeholder_id = -1;
+
+    std::string_view fallback_template;
+    bool close_think_when_off = true;
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -163,7 +167,7 @@ class StreamParser {
   private:
     friend class ChatFormat;
     enum class State { outside, header, body };
-    enum class Kind { none, thinking, text, tool_json, tool_xml };
+    enum class Kind { none, thinking, text, tool_json, tool_xml, tool_args };
 
     struct ToolState {
         int index = 0;
@@ -220,6 +224,9 @@ class StreamParser {
     void emit_param(std::string_view value, std::vector<Delta>& out);
     void close_function(std::vector<Delta>& out);
     void close_raw(std::string_view body, std::vector<Delta>& out);
+    void push_tool_args(std::string_view text, std::vector<Delta>& out);
+    void split_tool_args(std::vector<Delta>& out);
+    void close_tool_args(std::vector<Delta>& out);
 
     std::shared_ptr<const detail::FormatData> fmt_;
     std::vector<std::string> stop_;
@@ -238,6 +245,7 @@ class StreamParser {
     std::string hold_;
     std::string tag_buf_;
     std::string tool_tag_buf_;
+    std::string args_buf_;
     std::optional<ToolState> tool_;
     XmlState xml_;
     Trim trim_reasoning_;
@@ -287,6 +295,7 @@ class ChatFormat {
         std::optional<int32_t> turn_open_token;
         std::optional<int32_t> tool_json_channel_token;
         bool is_inline_tags = false;
+        bool has_tool_args = false;
     };
 
     std::vector<int32_t> stop_ids() const;

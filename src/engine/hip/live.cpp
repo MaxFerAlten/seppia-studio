@@ -79,7 +79,9 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
 }
 
 std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
-    const std::string base = (family == "qwen4") ? "qwen4-35b-a3b" : "inkling-2-mini";
+    const std::string base = family == "qwen4"      ? "qwen4-35b-a3b"
+                             : family == "mistral5" ? "mistral5"
+                                                    : "inkling-2-mini";
     if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
         return base + "-abliterated";
     }

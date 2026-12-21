@@ -60,7 +60,7 @@ struct TokenBoundary {
 
 class Tokenizer {
   public:
-    enum class SplitRule : uint8_t { gpt4_o200k, qwen2 };
+    enum class SplitRule : uint8_t { gpt4_o200k, qwen2, tekken };
     static Tokenizer load(const std::filesystem::path& model_path);
     static Tokenizer from_json(std::string_view tokenizer_json);
     static Tokenizer from_gguf(const gguf::File& file);
@@ -94,6 +94,7 @@ class Tokenizer {
     void finalize_added_candidates();
     void encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const;
     void encode_piece(std::string_view piece, std::vector<int32_t>& ids) const;
+    void derive_rank_merges();
 
     std::vector<std::string> token_bytes_;
     std::vector<bool> special_;

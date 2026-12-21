@@ -9,6 +9,7 @@
 #include <utf8proc/utf8proc.h>
 
 #include <algorithm>
+#include <span>
 #include <limits>
 #include <queue>
 #include <stdexcept>
@@ -229,10 +230,15 @@ std::size_t piece_end(const TextView& t, std::size_t pos, Tokenizer::SplitRule r
         static constexpr Element k_a1[] = {{c_prefix, 0, 1}, {c_upper, 0, k_many}, {c_lower, 1, k_many}};
         static constexpr Element k_a2[] = {{c_prefix, 0, 1}, {c_upper, 1, k_many}, {c_lower, 0, k_many}};
         static constexpr Element k_a3[] = {{c_number, 1, 3}};
+        static constexpr Element k_t3[] = {{c_number, 1, 1}};
         static constexpr Element k_a4[] = {{c_blank, 0, 1}, {c_symbol, 1, k_many}, {c_crlf_slash, 0, k_many}};
-        if (match_elements(t, k_a1, pos, false, end)) return contraction(t, end);
-        if (match_elements(t, k_a2, pos, false, end)) return contraction(t, end);
-        if (match_elements(t, k_a3, pos, false, end)) return end;
+        const bool is_tekken = rule == Tokenizer::SplitRule::tekken;
+        if (match_elements(t, k_a1, pos, false, end)) return is_tekken ? end : contraction(t, end);
+        if (match_elements(t, k_a2, pos, false, end)) return is_tekken ? end : contraction(t, end);
+        if (match_elements(t, is_tekken ? std::span<const Element>(k_t3) : std::span<const Element>(k_a3), pos,
+                           false, end)) {
+            return end;
+        }
         if (match_elements(t, k_a4, pos, false, end)) return end;
     }
     if (match_elements(t, k_a5, pos, false, end)) return end;
@@ -466,8 +472,12 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
         tok.pre_tokenizer_ = std::string(*pre);
         if (pre->starts_with("qwen")) {
             tok.split_rule_ = SplitRule::qwen2;
+        } else if (*pre == "tekken") {
+            tok.split_rule_ = SplitRule::tekken;
         }
     }
+    const std::size_t control_count = std::min<std::size_t>(
+        vocab_size, file.kv_u64("tokenizer.ggml.tekken_special_count").value_or(0));
 
     StringIdMap by_symbol;
     by_symbol.reserve(vocab_size);
@@ -480,7 +490,7 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
         const std::int32_t ttype = token_types.empty() ? 0 : token_types[i];
         bool is_added_token = false;
         bool is_special_token = false;
-        if (ttype == k_gguf_token_control || ttype == k_gguf_token_unused) {
+        if (i < control_count || ttype == k_gguf_token_control || ttype == k_gguf_token_unused) {
             is_added_token = true;
             is_special_token = true;
         } else if (ttype == k_gguf_token_user_defined) {
@@ -514,7 +524,10 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
     }
     tok.finalize_added_candidates();
 
-    if (const auto* merges = file.kv_string_array("tokenizer.ggml.merges")) {
+    const auto* merges = file.kv_string_array("tokenizer.ggml.merges");
+    if (tok.split_rule_ == SplitRule::tekken && (merges == nullptr || merges->empty())) {
+        tok.derive_rank_merges();
+    } else if (merges != nullptr) {
         tok.merges_.reset(merges->size());
         std::string merged;
         std::int32_t rank = 0;
@@ -532,6 +545,34 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
 
     populate_byte_ids(tok.byte_ids_, by_symbol, b2c, "gguf: ");
     return tok;
+}
+
+void Tokenizer::derive_rank_merges() {
+    struct Rule {
+        std::uint64_t key = 0;
+        std::int32_t result = -1;
+    };
+    std::vector<Rule> rules;
+    rules.reserve(vocab_by_bytes_.size() * 4);
+    for (std::size_t id = 0; id < token_bytes_.size(); ++id) {
+        if (added_[id]) continue;
+        const std::string_view bytes = token_bytes_[id];
+        const auto self = vocab_by_bytes_.find(bytes);
+        if (self == vocab_by_bytes_.end() || self->second != static_cast<std::int32_t>(id)) continue;
+        for (std::size_t cut = 1; cut < bytes.size(); ++cut) {
+            const auto l = vocab_by_bytes_.find(bytes.substr(0, cut));
+            if (l == vocab_by_bytes_.end()) continue;
+            const auto r = vocab_by_bytes_.find(bytes.substr(cut));
+            if (r == vocab_by_bytes_.end()) continue;
+            rules.push_back(Rule{pair_key(l->second, r->second), static_cast<std::int32_t>(id)});
+        }
+    }
+    merges_.reset(rules.size());
+    for (const Rule& rule : rules) {
+        if (!merges_.insert(rule.key, rule.result, rule.result)) {
+            throw std::invalid_argument("gguf: tekken vocabulary has ambiguous byte pairs");
+        }
+    }
 }
 
 void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) const {
