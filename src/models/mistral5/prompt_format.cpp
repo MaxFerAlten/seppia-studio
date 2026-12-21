@@ -64,14 +64,13 @@ const text::ChatDialect& chat_dialect() noexcept {
         .think_close = k_think_close,
         .tool_open = k_tool_calls,
         .tool_close = {},
-        .tool_args = k_tool_args,
         .required_stops = {k_eos},
         .optional_stops = {},
         .grammar_hard_stops = {},
         .image_placeholder = k_image,
         .fallback_image_placeholder_id = k_image_token_id,
         .fallback_template = k_tekken_template,
-        .close_think_when_off = false,
+        .tool_args_sep = k_tool_args,
     };
     return k_dialect;
 }

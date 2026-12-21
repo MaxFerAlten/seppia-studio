@@ -1,6 +1,11 @@
 #include "nn/mlp.h"
 
 #ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
+#include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
 #include "kernels/norm_hip/norm.h"
 #else
 #include "kernels/norm/norm.h"
@@ -13,10 +18,47 @@
 namespace seppia::nn {
 namespace {
 
-void run_activation_inplace(Activation act, Tensor<__nv_bfloat16> buf, Stream stream) {
+struct SwigluPair {
+    weights::Dense gate{};
+    weights::Dense up{};
+    bool valid = false;
+};
+
+SwigluPair resolve_swiglu_pair(const Mlp& mlp, bool allow_null_data) noexcept {
+    if (mlp.act != Activation::swiglu) return {};
+    if (mlp.is_split_gate()) {
+        if (mlp.fc1.has_bias() || mlp.up.has_bias()) return {};
+        return {mlp.fc1.w, mlp.up.w, true};
+    }
+    if (mlp.act_clamp != 0.0f || mlp.fc1.has_bias()) return {};
+    const int hidden = mlp.hidden_features();
+    if (hidden <= 0 || mlp.fc1.out_features() != 2 * hidden) return {};
+    const auto g = weights::slice_rows(mlp.fc1.w, 0, hidden, allow_null_data);
+    const auto u = weights::slice_rows(mlp.fc1.w, hidden, hidden, allow_null_data);
+    if (!g.has_value() || !u.has_value()) return {};
+    return {*g, *u, true};
+}
+
+weights::Dense probe_dense_for_measure(const weights::Dense& w) noexcept {
+    alignas(16) static constexpr std::byte k_measure_ptr[16]{};
+    weights::Dense out = w;
+    if (out.data == nullptr) {
+        out.data = k_measure_ptr;
+        if (out.scales == nullptr && weights::dense_spec(w.format).needs_scales) {
+            out.scales = k_measure_ptr;
+        }
+    }
+    return out;
+}
+
+void run_activation_inplace(Activation act, float act_clamp, Tensor<__nv_bfloat16> buf,
+                            cudaStream_t stream) {
     if (act == Activation::gelu_tanh) kernels::norm::gelu_tanh(buf.data, buf.numel(), stream);
     else if (act == Activation::gelu_exact) kernels::norm::gelu_exact(buf.data, buf.numel(), stream);
     else if (act == Activation::silu) kernels::norm::silu(buf.data, buf.numel(), stream);
+    else if (act == Activation::squared_relu_tanh) {
+        kernels::norm::squared_relu_tanh(buf.data, buf.numel(), act_clamp, stream);
+    }
 }
 
 void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
@@ -50,6 +92,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
     if (rows <= 0 || in_cols <= 0 || hidden <= 0 || out_cols <= 0) return;
 
     const int step = detail::effective_chunk(rows, mlp.chunk_rows);
+    const SwigluPair swiglu_pair = resolve_swiglu_pair(mlp, c.is_measuring());
 
     for (int r0 = 0; r0 < rows; r0 += step) {
         auto tmp = c.scope();
@@ -63,7 +106,29 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
         }
 
         Tensor<__nv_bfloat16> act_in{};
-        if (split) {
+        const bool in_aligned16 =
+            c.is_measuring() || norm.active() ||
+            (reinterpret_cast<std::uintptr_t>(in.data) & 15u) == 0u;
+        const bool use_fused_mx_pair =
+            swiglu_pair.valid && (n <= kernels::dense::k_max_decode_m || in_aligned16) &&
+            pick_split_mlp_path(mlp, n, detail::resolve_facts(mlp.fc1.facts),
+                                detail::resolve_paths(mlp.fc1.paths)) ==
+                SplitMlpPath::fused_mx_mma_pair;
+        if (use_fused_mx_pair) {
+            const gpu::Facts& facts = detail::resolve_facts(mlp.fc1.facts);
+            const gpu::Paths& paths = detail::resolve_paths(mlp.fc1.paths);
+            auto act_buf = c.alloc<__nv_bfloat16>(n, hidden);
+            auto mx_sc = c.scope();
+            const std::size_t mx_ws_bytes =
+                kernels::dense::mx_mma_scratch_bytes(hidden, in_cols, n, facts, true);
+            auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : Workspace{};
+            if (!c.is_measuring()) {
+                const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                kernels::dense::mx_mma_gate_up_bf16(in.data, n, swiglu_pair.gate, swiglu_pair.up,
+                                                    act_buf.data, facts, paths, c.stream, mws);
+            }
+            act_in = act_buf;
+        } else if (split) {
             auto gate_buf = c.alloc<__nv_bfloat16>(n, hidden);
             {
                 auto up_scope = c.scope();
@@ -89,9 +154,43 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
             act_in = act_buf;
         } else {
             auto fc1_out = c.alloc<__nv_bfloat16>(n, hidden);
-            mlp.fc1.forward(c, in, fc1_out);
-            if (!c.is_measuring()) run_activation_inplace(mlp.act, fc1_out, c.stream);
-            act_in = fc1_out;
+            const bool fuse_sqrelu_q8 =
+                mlp.act == Activation::squared_relu_tanh &&
+                out_kind == detail::OutKind::write_y && !mlp.fc2.has_bias() &&
+                n <= kernels::dense::k_max_decode_m && (hidden & 31) == 0 &&
+                kernels::dense::can_prepare_q8_1(mlp.fc2.w, n);
+            if (mlp.act == Activation::squared_relu_tanh && !fuse_sqrelu_q8) {
+                mlp.fc1.forward_with_epilogue(
+                    c, in, fc1_out,
+                    kernels::dense::DenseEpilogue{
+                        kernels::dense::DenseEpilogueKind::squared_relu_tanh, mlp.act_clamp});
+                act_in = fc1_out;
+            } else {
+                mlp.fc1.forward(c, in, fc1_out);
+                if (fuse_sqrelu_q8) {
+                    auto q8_sc = c.scope();
+                    const std::size_t q8_bytes = kernels::dense::q8_1_scratch_bytes(n, hidden);
+                    auto q8_ws = c.alloc_ws(q8_bytes);
+                    if (!c.is_measuring()) {
+                        const kernels::dense::Q8Scratch q8 = kernels::dense::bind_q8_1_scratch(
+                            q8_ws.data, q8_ws.bytes, n, hidden);
+                        const bool needs_sum = kernels::dense::q8_1_needs_sum(mlp.fc2.w.format);
+                        kernels::norm::squared_relu_tanh_to_q8_1(
+                            fc1_out.data, n, hidden, mlp.act_clamp, q8.qs, q8.ds, needs_sum,
+                            c.stream);
+                        const gpu::Facts& facts = detail::resolve_facts(mlp.fc2.facts);
+                        const gpu::Paths& paths = detail::resolve_paths(mlp.fc2.paths);
+                        kernels::dense::gemv_bf16_prepared(fc1_out.data, n, hidden, mlp.fc2.w,
+                                                           dst_buf.slice(r0, n).data, q8, facts,
+                                                           paths, c.stream);
+                    }
+                    continue;
+                }
+                if (!c.is_measuring()) {
+                    run_activation_inplace(mlp.act, mlp.act_clamp, fc1_out, c.stream);
+                }
+                act_in = fc1_out;
+            }
         }
 
         if (out_kind == detail::OutKind::write_y) mlp.fc2.forward(c, act_in, dst_buf.slice(r0, n));
@@ -99,6 +198,30 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
     }
 }
 
+}
+
+SplitMlpPath pick_split_mlp_path(const Mlp& mlp, int rows, const gpu::Facts& facts,
+                                 const gpu::Paths& paths) noexcept {
+    const SwigluPair pair = resolve_swiglu_pair(mlp, true);
+    if (!pair.valid) return SplitMlpPath::separate_linear_swiglu;
+    const weights::Dense gate = probe_dense_for_measure(pair.gate);
+    const weights::Dense up = probe_dense_for_measure(pair.up);
+    if (!kernels::dense::supports_mx_mma_pair(gate, up, rows, facts, paths)) {
+        return SplitMlpPath::separate_linear_swiglu;
+    }
+    if (mlp.is_split_gate()) {
+        if (pick_linear_path(gate, rows, facts, paths) != LinearPath::mx_mma ||
+            pick_linear_path(up, rows, facts, paths) != LinearPath::mx_mma) {
+            return SplitMlpPath::separate_linear_swiglu;
+        }
+        return SplitMlpPath::fused_mx_mma_pair;
+    }
+    if (rows >= 2 && rows <= 16) return SplitMlpPath::separate_linear_swiglu;
+    const weights::Dense fc1 = probe_dense_for_measure(mlp.fc1.w);
+    if (pick_linear_path(fc1, rows, facts, paths) != LinearPath::mx_mma) {
+        return SplitMlpPath::separate_linear_swiglu;
+    }
+    return SplitMlpPath::fused_mx_mma_pair;
 }
 
 void Mlp::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y) const {

@@ -1,6 +1,6 @@
 #include "core/hip/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/common_hip/cp_async.cuh"
 #include "kernels/common_hip/exl3_device.cuh"
 #include "kernels/common_hip/l2.cuh"

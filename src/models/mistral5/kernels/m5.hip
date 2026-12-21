@@ -4,7 +4,7 @@
 #include "models/mistral5/kernels/m5.h"
 
 #include "core/hip/check.h"
-#include "core/host/check.h"
+#include "core/check.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

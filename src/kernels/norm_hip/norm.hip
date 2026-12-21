@@ -2,8 +2,8 @@
 #include "kernels/norm_hip/norm.h"
 
 #include "core/hip/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/common_hip/convert.cuh"
 
 #include <cstdint>

@@ -1,16 +1,16 @@
 // HIP port of the CUDA dflash2 top-k kernels: topk_merge (stage2) and topk_candidates (stage1+merge).
 // gfx1100 is wave32 so warp order matches CUDA; ROCm sync/shuffle/ballot need 64-bit masks.
-#include "models/common/dflash2.h"  // topk_merge/topk_candidates decls + k_max_top_k/k_topk_chunks
+#include "kernels/head/topk_lm_head.h"  // topk_merge/topk_candidates decls + k_topk_max_k/k_topk_chunks
 #include "kernels/common_hip/topk.cuh"
 #include "core/hip/check.h"   // HIP_CHECK
-#include "core/host/check.h"  // SEPPIA_CHECK
+#include "core/check.h"  // SEPPIA_CHECK
 
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <cstddef>
 
-namespace seppia::dflash2::kernels {
+namespace seppia::kernels::head {
 namespace {
 
 __device__ __forceinline__ void warp_bitonic_merge32_desc(float& v, int32_t& id, int lane) {
@@ -52,7 +52,7 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
                    const int32_t* __restrict__ row_map, int num_chunks, int top_k,
                    float output_multiplier, float pre_softcap,
                    int32_t* __restrict__ cand_ids_out, float* __restrict__ unary_logits_out) {
-    static_assert(k_max_top_k == 32);
+    static_assert(k_topk_max_k == 32);
     constexpr int k_warps = 16;
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -61,8 +61,8 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
     const int total = num_chunks * top_k;
     const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(total);
 
-    __shared__ float sm_vals[k_warps][k_max_top_k];
-    __shared__ int32_t sm_ids[k_warps][k_max_top_k];
+    __shared__ float sm_vals[k_warps][k_topk_max_k];
+    __shared__ int32_t sm_ids[k_warps][k_topk_max_k];
 
     float cur_v = -INFINITY;
     int32_t cur_id = 0x7FFFFFFF;
@@ -181,8 +181,8 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
     const int begin = chunk * chunk_len;
     const int end = (begin + chunk_len < valid_vocab) ? (begin + chunk_len) : valid_vocab;
 
-    __shared__ float sm_vals[k_warps][k_max_top_k];
-    __shared__ int32_t sm_ids[k_warps][k_max_top_k];
+    __shared__ float sm_vals[k_warps][k_topk_max_k];
+    __shared__ int32_t sm_ids[k_warps][k_topk_max_k];
     __shared__ float sm_cvals[k_warps][32];
     __shared__ int32_t sm_cids[k_warps][32];
 
@@ -241,9 +241,9 @@ void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int
     if (rows <= 0) return;
     SEPPIA_CHECK(stage_vals != nullptr && stage_ids != nullptr && cand_ids_out != nullptr &&
                      unary_logits_out != nullptr,
-                 "dflash2::topk_merge: null pointer");
-    SEPPIA_CHECK(num_chunks >= 1 && top_k >= 1 && top_k <= k_max_top_k,
-                 "dflash2::topk_merge: invalid shape");
+                 "head::topk_merge: null pointer");
+    SEPPIA_CHECK(num_chunks >= 1 && top_k >= 1 && top_k <= k_topk_max_k,
+                 "head::topk_merge: invalid shape");
     topk_stage2_kernel<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
         stage_vals, stage_ids, row_map, num_chunks, top_k, output_multiplier, pre_softcap,
         cand_ids_out, unary_logits_out);
@@ -257,10 +257,10 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
     if (rows <= 0) return;
     SEPPIA_CHECK(logits != nullptr && stage_vals != nullptr && stage_ids != nullptr &&
                      cand_ids_out != nullptr && unary_logits_out != nullptr,
-                 "dflash2::topk_candidates: null pointer");
+                 "head::topk_candidates: null pointer");
     SEPPIA_CHECK(valid_vocab >= top_k && row_stride >= valid_vocab && top_k >= 1 &&
-                     top_k <= k_max_top_k,
-                 "dflash2::topk_candidates: invalid shape");
+                     top_k <= k_topk_max_k,
+                 "head::topk_candidates: invalid shape");
     const dim3 grid1(static_cast<unsigned>(k_topk_chunks), static_cast<unsigned>(rows));
     topk_stage1_kernel<<<grid1, 256, 0, stream>>>(logits, valid_vocab, row_stride, top_k,
                                                   stage_vals, stage_ids);
@@ -269,4 +269,4 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
                cand_ids_out, unary_logits_out, stream, row_map);
 }
 
-}  // namespace seppia::dflash2::kernels
+}  // namespace seppia::kernels::head

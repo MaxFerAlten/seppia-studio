@@ -1,7 +1,7 @@
 #include "kernels/loop_hip/loop_mixer.h"
 
 #include "core/hip/check.h"
-#include "core/host/math.h"
+#include "core/math.h"
 #include "kernels/common_hip/convert.cuh"
 
 #include <hip/hip_runtime.h>

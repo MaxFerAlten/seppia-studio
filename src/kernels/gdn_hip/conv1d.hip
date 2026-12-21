@@ -2,7 +2,7 @@
 #include "kernels/gdn_hip/gdn_device.cuh"
 
 #include "core/hip/check.h"
-#include "core/host/math.h"
+#include "core/math.h"
 
 namespace seppia::kernels::gdn {
 namespace {

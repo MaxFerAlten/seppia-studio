@@ -1,9 +1,10 @@
 #pragma once
 
-#include "core/cuda/graph.h"
-#include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
+#include "core/graph.h"
+#include "core/heap.h"
+#include "core/math.h"
+#include "core/memory.h"
+#include "core/stream.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "models/inkling2/arch.h"
 #include "seppia/draft.h"
@@ -21,13 +22,9 @@ namespace seppia::draft {
 
 class DeviceDrafter : public Drafter {
   public:
+    bool supports_device_overlap() const noexcept override { return true; }
     virtual const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept = 0;
-    virtual bool tree_enabled_at(int pos) const noexcept = 0;
-    virtual bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept = 0;
-    virtual void bind_round(const kernels::draft::RoundInputs& in, Stream stream) = 0;
-    virtual Proposal advance_device(int round_start_pos, Stream stream) = 0;
-    virtual void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
-                                   Stream stream) = 0;
+    const void* native_tree_proposal_dev() const noexcept override { return tree_proposal_dev(); }
 };
 
 class Dspark final : public DeviceDrafter {
@@ -52,6 +49,7 @@ class Dspark final : public DeviceDrafter {
     Kind kind() const noexcept override { return Kind::dspark; }
     bool has_taps() const noexcept override { return true; }
     int max_tokens() const noexcept override { return max_tokens_; }
+    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     Proposal proposal_buffers() const noexcept override;
 
@@ -75,11 +73,11 @@ class Dspark final : public DeviceDrafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept override { return tree_prop_; }
-    bool tree_enabled_at(int pos) const noexcept override {
+    bool native_tree_enabled_at(int pos) const noexcept override {
         return max_tokens_ >= k_gamma && (tree_opt_in_ || pos >= k_tree_min_pos);
     }
-    bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept override;
-    void bind_round(const kernels::draft::RoundInputs& in, Stream stream) override;
+    bool has_round_binding(const RoundBinding& in) const noexcept override;
+    void bind_round(const RoundBinding& in, Stream stream) override;
     Proposal advance_device(int round_start_pos, Stream stream) override;
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) override;
 
@@ -88,6 +86,30 @@ class Dspark final : public DeviceDrafter {
     bool pdl_enabled() const noexcept { return enable_pdl_; }
 
   private:
+    static constexpr int k_local_slots =
+        kernels::draft::k_window + kernels::draft::k_block_tokens;
+    static constexpr int k_commit_piece = 512;
+    static constexpr int k_note_stage_tokens = 1024;
+    static constexpr bool k_global_fp8 = true;
+    static constexpr std::size_t k_global_slot_bytes =
+        std::size_t(kernels::draft::k_kv_dim) * (k_global_fp8 ? 1 : 2);
+    static constexpr std::size_t k_local_ring_bytes =
+        std::size_t(kernels::draft::k_window) * kernels::draft::k_kv_dim * 2;
+    static constexpr std::size_t k_blas_ws_bytes = std::size_t{2} << 20;
+    static constexpr std::size_t k_note_ids_off = 0;
+    static constexpr std::size_t k_note_ids_bytes =
+        std::size_t(k_note_stage_tokens) * sizeof(int32_t);
+    static constexpr std::size_t k_note_seg_off =
+        math::align_up(k_note_ids_off + k_note_ids_bytes, 256);
+    static constexpr std::size_t k_note_seg_bytes = 256;
+    static constexpr std::size_t k_note_w1_off =
+        math::align_up(k_note_seg_off + k_note_seg_bytes, 256);
+    static constexpr std::size_t k_note_w1_bytes =
+        std::size_t(k_note_stage_tokens) * kernels::draft::k_rank * sizeof(uint16_t);
+    static constexpr std::size_t k_note_stage_bytes =
+        math::align_up(k_note_w1_off + k_note_w1_bytes, 256);
+    static constexpr bool is_local_layer(int layer) noexcept { return layer != 1; }
+
     struct Layer {
         const uint16_t* in_norm = nullptr;
         const uint16_t* post_norm = nullptr;
@@ -250,5 +272,11 @@ class Dspark final : public DeviceDrafter {
     void* tree_ws_ = nullptr;
     cuda::Graph commit_graph_;
 };
+
+std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
+                                               const gpu::Facts& facts, bool use_cuda_graphs,
+                                               const std::filesystem::path& model_path,
+                                               const SharedWeights& shared_weights,
+                                               int max_ctx_tokens, Stream stream);
 
 }  // namespace seppia::draft

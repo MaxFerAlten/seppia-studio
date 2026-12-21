@@ -6,8 +6,8 @@
 // ROCm/hipBLAS-common and ROCm/hip develop-branch headers (target: hipBLASLt 1.4, ROCm 7.16).
 #include "kernels/blas_hip/blas.h"
 
-#include "core/host/check.h"
-#include "core/host/perf.h"
+#include "core/check.h"
+#include "core/perf.h"
 
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>

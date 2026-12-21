@@ -10,6 +10,11 @@
 #else
 #include "kernels/head/head.h"
 #endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/pruned_unembed.h"
+#else
+#include "kernels/head/pruned_unembed.h"
+#endif
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"
@@ -23,6 +28,22 @@
 
 namespace seppia::nn {
 
+enum class HeadPath : std::uint8_t {
+    exl3_gemv,
+    mxfp8_lt,
+    block_gemm_120a,
+    mx_mma,
+    head_gemv,
+    fp8_a16,
+    gemv,
+    small_gemm_q8_strip,
+    gemv_strip,
+    bf16_dequant,
+};
+
+HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& facts,
+                        const gpu::Paths& paths, bool allow_mxfp8_lt = true) noexcept;
+
 struct LmHead {
     weights::Dense w{};
     const gpu::Facts* facts = nullptr;
@@ -31,6 +52,9 @@ struct LmHead {
 
     constexpr int vocab_size() const noexcept { return w.rows; }
     constexpr int in_features() const noexcept { return w.cols; }
+    constexpr bool supports_pruned() const noexcept {
+        return kernels::head::pruned::supports_weights(w);
+    }
 
     Tensor<float> operator()(Ctx& c, Tensor<const __nv_bfloat16> x) const {
         auto logits = c.alloc<float>(x.rows, vocab_size());

@@ -6,7 +6,7 @@
 #endif
 
 #include "core/hip/check.h"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/moe_hip/moe_device.cuh"
 
 #include <cstdint>

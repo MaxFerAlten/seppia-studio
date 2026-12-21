@@ -48,4 +48,6 @@ class Heap {
     std::vector<std::size_t> chunk_bytes_;
 };
 
+bool vmm_supported(int device = -1) noexcept;
+
 }  // namespace seppia::hip

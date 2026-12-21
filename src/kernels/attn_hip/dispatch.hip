@@ -1,8 +1,8 @@
 #include "hip/hip_runtime.h"
 #include "kernels/attn_hip/attn.h"
 
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 
 #include <algorithm>
 #include <cstdint>

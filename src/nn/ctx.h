@@ -1,15 +1,19 @@
 #pragma once
 
-#include "core/host/bump.h"
+#include "core/bump.h"
 #include "nn/tensor.h"
 
 #include "seppia/bf16.h"
 #include "seppia/types.h"
 #ifndef SEPPIA_HIP_BACKEND
-#include <cuda_runtime_api.h>  // keep the original CUDA transitive include for shared TUs
+#ifndef SEPPIA_HIP_BACKEND
+#include <cuda_runtime_api.h>
+#endif  // keep the original CUDA transitive include for shared TUs
 #endif
 
+#include <array>
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 
 namespace seppia::nn {
@@ -115,5 +119,42 @@ struct Ctx {
                               align_bytes);
     }
 };
+
+struct PrefillMeasureGrid {
+    static constexpr int k_max_points = 32;
+    std::array<int, k_max_points> values{};
+    int count = 0;
+
+    constexpr const int* begin() const noexcept { return values.data(); }
+    constexpr const int* end() const noexcept { return values.data() + count; }
+};
+static_assert(std::is_trivially_copyable_v<PrefillMeasureGrid>);
+
+constexpr PrefillMeasureGrid prefill_measure_grid(int cap) noexcept {
+    PrefillMeasureGrid out{};
+    if (cap <= 0) return out;
+    const std::array<int, 30> candidates = {
+        cap,  cap - 1, cap - 15,
+        1024, 1023,    512, 511, 256, 255,
+        129,  128,     127, 97,  96,  95,
+        65,   64,      63,  49,  48,  47,
+        33,   32,      31,  17,  16,  15,
+        9,    8,       1,
+    };
+    for (int m : candidates) {
+        if (m < 1 || m > cap) continue;
+        bool dup = false;
+        for (int i = 0; i < out.count; ++i) {
+            if (out.values[static_cast<std::size_t>(i)] == m) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && out.count < PrefillMeasureGrid::k_max_points) {
+            out.values[static_cast<std::size_t>(out.count++)] = m;
+        }
+    }
+    return out;
+}
 
 }

@@ -1,6 +1,6 @@
 #include "cli/sfumato_ui.h"
 
-#include "core/host/os.h"
+#include "core/os.h"
 
 #include <algorithm>
 #include <array>
@@ -83,7 +83,8 @@ std::string render_levels(const std::vector<std::uint8_t>& levels, bool is_colou
 }
 
 bool has_colour() noexcept {
-    return os::is_tty_stdout() && os::env_var("NO_COLOR").empty() && os::enable_vt_output();
+    return os::is_tty_stdout() && os::env_var("NO_COLOR").empty() && os::enable_vt_output()
+           && os::enable_utf8_output();
 }
 
 std::string bayer_row(int row, bool is_colour) {
@@ -246,8 +247,13 @@ std::string format_load_line(int done, int total, double elapsed_s, std::string_
 }
 
 std::string short_gpu_name(std::string_view name) {
-    constexpr std::string_view k_prefix = "NVIDIA GeForce ";
-    if (name.starts_with(k_prefix)) name.remove_prefix(k_prefix.size());
+    constexpr std::string_view k_geforce = "NVIDIA GeForce ";
+    constexpr std::string_view k_nvidia = "NVIDIA ";
+    if (name.starts_with(k_geforce)) {
+        name.remove_prefix(k_geforce.size());
+    } else if (name.starts_with(k_nvidia)) {
+        name.remove_prefix(k_nvidia.size());
+    }
     return name.empty() ? std::string("unknown GPU") : std::string(name);
 }
 

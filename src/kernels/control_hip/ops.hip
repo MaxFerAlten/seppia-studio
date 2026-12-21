@@ -1,5 +1,5 @@
 #include "core/hip/check.h"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/common_hip/convert.cuh"
 #include "kernels/control_hip/control.h"
 

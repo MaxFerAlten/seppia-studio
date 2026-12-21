@@ -1,10 +1,11 @@
+#include "core/os.h"
 #include "models/inkling2/vision.h"
 
-#include "core/cuda/check.h"
-#include "core/host/bump.h"
-#include "core/host/check.h"
-#include "core/host/checkpoint.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/bump.h"
+#include "core/check.h"
+#include "core/checkpoint.h"
+#include "core/math.h"
 #include "models/inkling2/arch.h"
 #include "nn/ctx.h"
 #include "nn/norm.h"
@@ -103,14 +104,15 @@ void plan_weight_offsets(VisionWeights& w) noexcept {
 VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::VisionFormat fmt) {
     SEPPIA_CHECK(fmt != gpu::VisionFormat::auto_pick,
                  "load_vision_weights: format must be resolved before loading");
-    if (fmt == gpu::VisionFormat::int4) {
+    if (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::mxfp8 ||
+        fmt == gpu::VisionFormat::nvfp4) {
         throw std::invalid_argument(
-            "inkling2 vision does not support int4/w4a8; use int8, fp8, or bf16");
+            "inkling2 vision does not support int4/mxfp8/nvfp4; use int8, fp8, or bf16");
     }
     const checkpoint::Bundle bundle(path);
     if (vh::find_first(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight",
                                 "mm.2.weight"}) == nullptr) {
-        throw std::runtime_error("vision weights: no vision tower in " + path.string());
+        throw std::runtime_error("vision weights: no vision tower in " + os::path_utf8(path));
     }
 
     constexpr std::size_t k_h = vk::k_hidden;
@@ -375,6 +377,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                 vk::MergeScratch mgs{act_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
                 vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
                                   static_cast<uint16_t*>(out.data()), blas, c.stream);
+                streamer_.finish_epilogue(w.storage, c.stream);
             }
         }
     };

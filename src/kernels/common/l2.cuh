@@ -27,16 +27,15 @@ enum class Evict : uint8_t {
 template <Evict E>
 inline constexpr bool k_hinted = (SEPPIA_L2_HINTS != 0) && (E != Evict::none);
 
+template <Evict E>
+inline constexpr bool k_cs_fallback = (SEPPIA_L2_HINTS == 0) && (E == Evict::first);
+
 template <class Fn>
 inline void dispatch_evict(bool evict_first, Fn&& fn) {
-#if SEPPIA_L2_HINTS
     if (evict_first) {
         fn(std::integral_constant<Evict, Evict::first>{});
         return;
     }
-#else
-    (void)evict_first;
-#endif
     fn(std::integral_constant<Evict, Evict::none>{});
 }
 
@@ -66,6 +65,10 @@ __device__ __forceinline__ uint4 ld_stream(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -86,6 +89,10 @@ __device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -99,6 +106,31 @@ __device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, uint64_t pol) {
 }
 
 template <Evict E>
+__device__ __forceinline__ uint2 ld_stream_u2_256b(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile(
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(r.x), "=r"(r.y)
+            : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.L2::256B.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
+    }
+    return r;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint2*>(ptr));
+#endif
+}
+
+template <Evict E>
 __device__ __forceinline__ uint2 ld_stream_u2(const void* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint2 r;
@@ -106,6 +138,10 @@ __device__ __forceinline__ uint2 ld_stream_u2(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(r.x), "=r"(r.y)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
                      : "=r"(r.x), "=r"(r.y)
@@ -126,6 +162,8 @@ __device__ __forceinline__ uint32_t ld_stream_u32(const void* ptr, uint64_t pol)
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     }
@@ -144,6 +182,8 @@ __device__ __forceinline__ uint16_t ld_stream_u16(const void* ptr, uint64_t pol)
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
                      : "=h"(v)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     }
@@ -160,6 +200,8 @@ __device__ __forceinline__ uint32_t ld_u32_hinted(const void* ptr, uint64_t pol)
     uint32_t v;
     if constexpr (k_hinted<E>) {
         asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     }
@@ -176,6 +218,8 @@ __device__ __forceinline__ uint16_t ld_u16_hinted(const void* ptr, uint64_t pol)
     unsigned short v;
     if constexpr (k_hinted<E>) {
         asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     }
@@ -192,6 +236,8 @@ __device__ __forceinline__ uint8_t ld_u8_hinted(const void* ptr, uint64_t pol) {
     unsigned short v;
     if constexpr (k_hinted<E>) {
         asm volatile("ld.global.nc.L2::cache_hint.u8 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
     }
@@ -211,6 +257,11 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
                      : "memory");
     } else {
         asm volatile("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -265,11 +316,27 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int src
 }
 
 template <Evict E>
+__device__ __forceinline__ void cp_async16_slice(void* smem, uint8_t* off_out,
+                                                 std::uintptr_t addr, int total_bytes, int vec_idx,
+                                                 uint64_t pol) {
+    const int slack = static_cast<int>(addr & 15u);
+    const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+    const int rem = slack + total_bytes - vec_idx * 16;
+    const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
+    cp_async16<E>(smem, aligned + vec_idx * 16, sz, pol);
+    if (off_out != nullptr && vec_idx == 0) *off_out = static_cast<uint8_t>(slack);
+}
+
+template <Evict E>
 __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (k_hinted<E>) {
         asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;"
                      :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol)
+                     : "memory");
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("st.global.cs.v4.b32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                      : "memory");
     } else {
         asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};"
@@ -371,4 +438,66 @@ __device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
 #endif
 }
 
+__device__ __forceinline__ void discard_128b(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(ptr) : "memory");
+#else
+    (void)ptr;
+#endif
+}
+
+__device__ __forceinline__ void discard_range_128b(const void* base, std::size_t bytes, int tid,
+                                                   int stride_threads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const std::uintptr_t beg = reinterpret_cast<std::uintptr_t>(base);
+    const std::uintptr_t end = beg + bytes;
+    const std::uintptr_t first = (beg + 127u) & ~std::uintptr_t{127u};
+    const std::uintptr_t last = end & ~std::uintptr_t{127u};
+    const std::uintptr_t step = static_cast<std::uintptr_t>(stride_threads) * 128u;
+    for (std::uintptr_t addr = first + static_cast<std::uintptr_t>(tid) * 128u; addr < last;
+         addr += step) {
+        discard_128b(reinterpret_cast<const void*>(addr));
+    }
+#else
+    (void)base;
+    (void)bytes;
+    (void)tid;
+    (void)stride_threads;
+#endif
+}
+
+__device__ __forceinline__ int32_t ld_ro_weight_i32(const int32_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint32_t ld_ro_weight_u32(const uint32_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint8_t ld_ro_weight_u8(const uint8_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint16_t ld_ro_weight_u16(const uint16_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ float ld_ro_weight_f32(const float* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ float4 ld_ro_weight_f32x4(const float4* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint2 ld_ro_weight_u32x2(const uint2* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint4 ld_ro_weight_u128(const void* ptr) {
+    return __ldg(static_cast<const uint4*>(ptr));
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_ro_weight_u128(const void* ptr, uint64_t pol) {
+    return ld_stream<E>(ptr, pol);
+}
+
 }  // namespace seppia::kernels::l2
+
+namespace seppia::kernels {
+using l2::ld_ro_weight_f32;
+using l2::ld_ro_weight_f32x4;
+using l2::ld_ro_weight_i32;
+using l2::ld_ro_weight_u128;
+using l2::ld_ro_weight_u16;
+using l2::ld_ro_weight_u8;
+using l2::ld_ro_weight_u32;
+using l2::ld_ro_weight_u32x2;
+}  // namespace seppia::kernels

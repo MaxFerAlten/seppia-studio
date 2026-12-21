@@ -1,5 +1,5 @@
 #include "core/hip/check.h"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/head_hip/head.h"
 
 #include <hip/hip_runtime.h>

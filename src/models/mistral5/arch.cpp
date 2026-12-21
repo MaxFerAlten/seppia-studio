@@ -1,6 +1,6 @@
 #include "models/mistral5/arch.h"
 
-#include "core/host/gguf.h"
+#include "core/gguf.h"
 
 #include <stdexcept>
 #include <string>

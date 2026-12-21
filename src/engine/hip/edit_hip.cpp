@@ -17,11 +17,11 @@
 // upstream evolves edit::load. The CUDA build does not compile this file
 // (HIP-only path via seppia_engine_hip), so the original remains
 // authoritative there.
-#include "models/inkling2/edit.h"
+#include "edit/edit.h"
 
 #include "core/hip/check.h"
 #include "core/hip/memory.h"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "seppia/edit.h"
 
 #include <cstddef>
@@ -42,7 +42,7 @@ void delete_device_buffer(void* p) { delete static_cast<hip::DeviceBuffer*>(p); 
 }  // namespace
 
 Plan load(const Settings& settings, Stream stream, const ModelConfig& cfg) {
-    const ParsedPlan parsed = parse(settings);
+    const ParsedPlan parsed = parse(settings, cfg);
     Plan plan{};
     if (parsed.kind == Kind::none || parsed.blob.empty()) return plan;
 

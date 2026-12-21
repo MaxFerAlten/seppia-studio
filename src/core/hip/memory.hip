@@ -1,9 +1,9 @@
 #include "core/hip/memory.h"
 
 #include "core/hip/check.h"
-#include "core/host/math.h"
-#include "core/host/os.h"
-#include "core/host/perf.h"
+#include "core/math.h"
+#include "core/os.h"
+#include "core/perf.h"
 
 #include <hip/hip_runtime.h>
 

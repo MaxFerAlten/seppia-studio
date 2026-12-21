@@ -1,26 +1,18 @@
 #pragma once
 
-#ifdef SEPPIA_HIP_BACKEND
-// HIP build: the harness goes through the core/hip glue + compat shim
-// (tests/l0/l0_hip_shim.h); the CUDA includes below are replaced by the
-// shim's mappings.
-#include "l0_hip_shim.h"
-#else
-#include "core/cuda/check.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
-#endif
-
-#include "core/host/convert.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/graph.h"
+#include "core/memory.h"
+#include "core/stream.h"
+#include "core/convert.h"
+#include "core/math.h"
+#include "gpu_support.h"
 #include "seppia/gpu.h"
 #include "test_support.h"
 
-#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -30,25 +22,13 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::test::l0 {
 
-inline bool skip_without_gpu() noexcept {
-    int count = 0;
-    const cudaError_t err = cudaGetDeviceCount(&count);
-    if (err != cudaSuccess || count <= 0) {
-        (void)cudaGetLastError();
-        std::printf("SKIP: no CUDA GPU available (%s)\n", cudaGetErrorString(err));
-        return true;
-    }
-    if (cudaSetDevice(0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        std::printf("SKIP: cudaSetDevice(0) failed\n");
-        return true;
-    }
-    return false;
-}
+using seppia::test::VramScope;
+using seppia::test::skip_without_gpu;
 
 template <class T>
 class DeviceArray {
@@ -79,6 +59,12 @@ class DeviceArray {
     void zero(Stream stream = nullptr) {
         if (count_ > 0) CUDA_CHECK(cudaMemsetAsync(buf_.data(), 0, count_ * sizeof(T), stream));
     }
+
+    void poison(uint8_t byte = 0xFF, Stream stream = nullptr) {
+        if (count_ > 0) CUDA_CHECK(cudaMemsetAsync(buf_.data(), byte, count_ * sizeof(T), stream));
+    }
+
+    void poison_nan(Stream stream = nullptr) { poison(0xFF, stream); }
 
     void upload(std::span<const T> src) {
         SEPPIA_TEST_EQ(src.size(), count_);
@@ -215,7 +201,9 @@ inline double max_abs(const std::vector<T>& got, const std::vector<double>& ref)
     SEPPIA_TEST_EQ(got.size(), ref.size());
     double worst = 0.0;
     for (std::size_t i = 0; i < got.size(); ++i) {
-        worst = std::max(worst, std::fabs(to_f64(got[i]) - ref[i]));
+        const double g = to_f64(got[i]);
+        SEPPIA_TEST_CHECK(std::isfinite(g));
+        worst = std::max(worst, std::fabs(g - ref[i]));
     }
     return worst;
 }
@@ -268,6 +256,21 @@ inline double rms(const std::vector<double>& v) noexcept {
     double ss = 0.0;
     for (double x : v) ss += x * x;
     return std::sqrt(ss / static_cast<double>(std::max<std::size_t>(1, v.size())));
+}
+
+template <class T>
+inline double rms_ratio(const std::vector<T>& got, const std::vector<double>& ref) {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
+    double got2 = 0.0;
+    double ref2 = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double g = to_f64(got[i]);
+        SEPPIA_TEST_CHECK(std::isfinite(g));
+        got2 += g * g;
+        ref2 += ref[i] * ref[i];
+    }
+    if (ref2 > 1e-24) return std::sqrt(got2 / ref2);
+    return got2 <= 1e-24 ? 1.0 : std::numeric_limits<double>::infinity();
 }
 
 inline float round_bf16_f32(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
@@ -420,11 +423,6 @@ inline void clip_rows(std::vector<double>& x, int rows, int n, double t) {
     }
 }
 
-#ifndef SEPPIA_HIP_BACKEND
-// CUDA-graph capture benchmark — excluded on HIP builds: the hip graph API
-// has a different arity (hipGraphInstantiate), and graph support is a P3.2+
-// item (debt: "graphs plain + VMM"). Current users (dflash2_kernels,
-// kernels_dense_gemv) are not registered under HIP yet.
 template <class Fn>
 inline double graph_avg_us(Stream stream, int iters, Fn&& fn) {
     for (int i = 0; i < iters; ++i) fn(i);
@@ -453,6 +451,39 @@ inline double graph_avg_us(Stream stream, int iters, Fn&& fn) {
     CUDA_CHECK(cudaGraphDestroy(graph));
     return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
 }
-#endif  // SEPPIA_HIP_BACKEND
+
+template <class T, class CaptureFn, class PoisonFn>
+inline void verify_graph_capture_parity(Stream stream, CaptureFn&& fn, DeviceArray<T>& out,
+                                        PoisonFn&& poison_scratch) {
+    out.poison_nan(stream);
+    poison_scratch();
+    fn();
+    cuda::sync_download(stream);
+    const std::vector<T> eager_ref = out.download();
+    if constexpr (std::is_floating_point_v<T>) {
+        for (T v : eager_ref) SEPPIA_TEST_CHECK(std::isfinite(v));
+    }
+    if (!eager_ref.empty()) {
+        const auto bytes = std::as_bytes(std::span<const T>(eager_ref));
+        SEPPIA_TEST_CHECK(
+            std::any_of(bytes.begin(), bytes.end(), [](std::byte b) { return b != std::byte{0xFF}; }));
+    }
+
+    cuda::Graph graph;
+    graph.capture(stream, [&] { fn(); });
+    graph.instantiate(stream);
+
+    for (int replay = 0; replay < 2; ++replay) {
+        out.poison_nan(stream);
+        poison_scratch();
+        graph.launch(stream);
+        cuda::sync_download(stream);
+        const std::vector<T> graph_out = out.download();
+        SEPPIA_TEST_EQ(graph_out.size(), eager_ref.size());
+        SEPPIA_TEST_CHECK(graph_out.empty() ||
+                          std::memcmp(graph_out.data(), eager_ref.data(),
+                                      graph_out.size() * sizeof(T)) == 0);
+    }
+}
 
 }  // namespace seppia::test::l0

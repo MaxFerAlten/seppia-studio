@@ -1,9 +1,9 @@
 #include "core/hip/heap.h"
 
 #include "core/hip/check.h"
-#include "core/host/math.h"
-#include "core/host/os.h"
-#include "core/host/perf.h"
+#include "core/math.h"
+#include "core/os.h"
+#include "core/perf.h"
 
 #include <hip/hip_runtime.h>
 
@@ -220,6 +220,21 @@ void* Heap::alloc(std::size_t bytes, std::size_t align_bytes) {
 
 void* Heap::reserve_slice(std::size_t bytes, std::size_t align_bytes) {
     return bump_alloc(bytes, align_bytes, false, "reserve_slice");
+}
+
+bool vmm_supported(int device) noexcept {
+    if (device == -1 && hipGetDevice(&device) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    if (device < 0) return false;
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = device;
+    std::size_t granularity_bytes = 0;
+    return hipMemGetAllocationGranularity(&granularity_bytes, &prop,
+                                          hipMemAllocationGranularityMinimum) == hipSuccess;
 }
 
 }  // namespace seppia::hip

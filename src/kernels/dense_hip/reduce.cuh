@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/hip/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/common_hip/convert.cuh"
 #include "kernels/common_hip/dispatch.cuh"
 #include "kernels/common_hip/l2.cuh"

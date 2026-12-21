@@ -1,6 +1,6 @@
 #include "models/qwen4/loop_adapter.h"
 
-#include "core/host/safetensors.h"
+#include "core/safetensors.h"
 #include "seppia/weights.h"
 
 #include <algorithm>

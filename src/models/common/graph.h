@@ -1,21 +1,9 @@
 #pragma once
 
-// Backend seam (P3.2c): seppia::Stream is the stream type on both backends
-// (include/seppia/types.h); graph/capture API names are #ifdef-gated below.
-// HIP mirrors the CUDA graph API 1:1 except hipGraphInstantiate, which takes
-// 5 args; the flags form is hipGraphInstantiateWithFlags (verified against
-// ROCm 7.2.4 headers on the build server).
-#include "seppia/types.h"
-
-#ifdef SEPPIA_HIP_BACKEND
-#include "core/hip/check.h"
-
-#include <hip/hip_runtime.h>
-#else
-#include "core/cuda/check.h"
+#include "core/cuda_check.h"
+#include "core/perf.h"
 
 #include <cuda_runtime.h>
-#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -37,6 +25,16 @@ struct GraphCaptureResult {
     const char* error = nullptr;
 };
 
+inline void record_graph_result(perf::GraphStats& stats, const GraphCaptureResult& r,
+                                const char* fallback_reason = "capture_fallback") {
+    if (r.status == GraphReplay::fallback) {
+        stats.record_off(r.error ? r.error : fallback_reason, true);
+        return;
+    }
+    if (r.status == GraphReplay::captured) stats.record_capture();
+    stats.record_replay();
+}
+
 namespace detail {
 
 inline bool is_capture_exception(const std::exception& e) noexcept {
@@ -46,23 +44,16 @@ inline bool is_capture_exception(const std::exception& e) noexcept {
 }
 
 struct CaptureGuard {
-    Stream stream = nullptr;
+    cudaStream_t stream = nullptr;
     bool active = false;
 
-    explicit CaptureGuard(Stream s) noexcept : stream(s), active(true) {}
+    explicit CaptureGuard(cudaStream_t s) noexcept : stream(s), active(true) {}
     ~CaptureGuard() noexcept {
         if (!active) return;
-#ifdef SEPPIA_HIP_BACKEND
-        hipGraph_t discarded = nullptr;
-        (void)hipStreamEndCapture(stream, &discarded);
-        if (discarded) (void)hipGraphDestroy(discarded);
-        (void)hipGetLastError();
-#else
         cudaGraph_t discarded = nullptr;
         (void)cudaStreamEndCapture(stream, &discarded);
         if (discarded) cudaGraphDestroy(discarded);
         (void)cudaGetLastError();
-#endif
     }
     CaptureGuard(const CaptureGuard&) = delete;
     CaptureGuard& operator=(const CaptureGuard&) = delete;
@@ -70,48 +61,24 @@ struct CaptureGuard {
 };
 
 struct GraphHandle {
-#ifdef SEPPIA_HIP_BACKEND
-    hipGraph_t graph = nullptr;
-#else
     cudaGraph_t graph = nullptr;
-#endif
     GraphHandle() = default;
     ~GraphHandle() noexcept {
-        if (graph) {
-#ifdef SEPPIA_HIP_BACKEND
-            (void)hipGraphDestroy(graph);
-#else
-            cudaGraphDestroy(graph);
-#endif
-        }
+        if (graph) cudaGraphDestroy(graph);
     }
     GraphHandle(const GraphHandle&) = delete;
     GraphHandle& operator=(const GraphHandle&) = delete;
 };
 
 struct GraphExecHandle {
-#ifdef SEPPIA_HIP_BACKEND
-    hipGraphExec_t exec = nullptr;
-#else
     cudaGraphExec_t exec = nullptr;
-#endif
     GraphExecHandle() = default;
     ~GraphExecHandle() noexcept {
-        if (exec) {
-#ifdef SEPPIA_HIP_BACKEND
-            (void)hipGraphExecDestroy(exec);
-#else
-            cudaGraphExecDestroy(exec);
-#endif
-        }
+        if (exec) cudaGraphExecDestroy(exec);
     }
     GraphExecHandle(const GraphExecHandle&) = delete;
     GraphExecHandle& operator=(const GraphExecHandle&) = delete;
-#ifdef SEPPIA_HIP_BACKEND
-    hipGraphExec_t release() noexcept { return std::exchange(exec, nullptr); }
-#else
     cudaGraphExec_t release() noexcept { return std::exchange(exec, nullptr); }
-#endif
 };
 
 }
@@ -119,11 +86,7 @@ struct GraphExecHandle {
 template <class Key, class Payload = std::monostate>
 struct GraphCacheEntry {
     Key key{};
-#ifdef SEPPIA_HIP_BACKEND
-    hipGraphExec_t exec = nullptr;
-#else
     cudaGraphExec_t exec = nullptr;
-#endif
     Payload payload{};
     std::uint64_t last_use = 0;
 };
@@ -153,24 +116,16 @@ struct GraphCache {
         return nullptr;
     }
 
-#ifdef SEPPIA_HIP_BACKEND
-    GraphCacheEntry<Key, Payload>& insert(const Key& key, hipGraphExec_t exec,
-                                          Payload payload = {}) {
-#else
     GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec,
-                                          Payload payload = {}) {
-#endif
+                                          Payload payload = {}, Stream stream = nullptr) {
         if (entries.size() >= MaxEntries) {
             auto victim = std::min_element(entries.begin(), entries.end(),
                                            [](const auto& a, const auto& b) {
                                                return a.last_use < b.last_use;
                                            });
             if (victim->exec) {
-#ifdef SEPPIA_HIP_BACKEND
-                (void)hipGraphExecDestroy(victim->exec);
-#else
+                if (stream != nullptr) cuda::sync_setup(stream);
                 cudaGraphExecDestroy(victim->exec);
-#endif
             }
             entries.erase(victim);
         }
@@ -178,14 +133,13 @@ struct GraphCache {
         return entries.back();
     }
 
-    void clear() noexcept {
+    void clear(Stream stream = nullptr) noexcept {
+        if (stream != nullptr && !entries.empty()) {
+            cuda::drain_teardown(stream);
+        }
         for (auto& entry : entries) {
             if (entry.exec) {
-#ifdef SEPPIA_HIP_BACKEND
-                (void)hipGraphExecDestroy(entry.exec);
-#else
                 cudaGraphExecDestroy(entry.exec);
-#endif
                 entry.exec = nullptr;
             }
         }
@@ -193,116 +147,107 @@ struct GraphCache {
     }
 };
 
+namespace detail {
+
 template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     Stream stream, RunFn&& run_capture,
-                                     MakePayloadFn&& make_payload,
-                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+GraphCaptureResult capture_into_cache(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                      cudaStream_t stream, RunFn&& run_capture,
+                                      MakePayloadFn&& make_payload, bool launch_after_capture,
+                                      GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
     if (auto* hit = cache.find(key)) {
-#ifdef SEPPIA_HIP_BACKEND
-        HIP_CHECK(hipGraphLaunch(hit->exec, stream));
-#else
-        CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
-#endif
+        if (launch_after_capture) CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
         if (out_entry) *out_entry = hit;
         return {GraphReplay::hit, nullptr};
     }
-#ifdef SEPPIA_HIP_BACKEND
-    const hipError_t begin_err =
-        hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
-    if (begin_err != hipSuccess) return {GraphReplay::fallback, hipGetErrorName(begin_err)};
-#else
     const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-    if (begin_err != cudaSuccess) return {GraphReplay::fallback, cudaGetErrorName(begin_err)};
-#endif
+    if (begin_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {GraphReplay::fallback, cudaGetErrorName(begin_err)};
+    }
 
-    detail::GraphHandle captured;
-#ifdef SEPPIA_HIP_BACKEND
-    hipError_t end_err = hipSuccess;
-#else
+    GraphHandle captured;
     cudaError_t end_err = cudaSuccess;
-#endif
     {
-        detail::CaptureGuard cap_guard(stream);
+        CaptureGuard cap_guard(stream);
         try {
             run_capture();
-        } catch (const std::exception& e) {
-#ifdef SEPPIA_HIP_BACKEND
-            hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
-            (void)hipStreamGetCaptureInfo(stream, &cap_status, nullptr);
-            if (cap_status != hipStreamCaptureStatusInvalidated &&
-                !detail::is_capture_exception(e)) {
-                throw;
-            }
-            cap_guard.disarm();
-            hipGraph_t discarded = nullptr;
-            end_err = hipStreamEndCapture(stream, &discarded);
-            if (discarded) (void)hipGraphDestroy(discarded);
-            return {GraphReplay::fallback,
-                    end_err != hipSuccess ? hipGetErrorName(end_err) : "capture_error"};
-#else
+        } catch (const std::exception& exc) {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             (void)cudaStreamGetCaptureInfo(stream, &cap_status, nullptr);
             if (cap_status != cudaStreamCaptureStatusInvalidated &&
-                !detail::is_capture_exception(e)) {
+                !is_capture_exception(exc)) {
                 throw;
             }
             cap_guard.disarm();
             cudaGraph_t discarded = nullptr;
             end_err = cudaStreamEndCapture(stream, &discarded);
             if (discarded) cudaGraphDestroy(discarded);
+            (void)cudaGetLastError();
             return {GraphReplay::fallback,
                     end_err != cudaSuccess ? cudaGetErrorName(end_err) : "capture_error"};
-#endif
         }
         cap_guard.disarm();
-#ifdef SEPPIA_HIP_BACKEND
-        end_err = hipStreamEndCapture(stream, &captured.graph);
-#else
         end_err = cudaStreamEndCapture(stream, &captured.graph);
-#endif
     }
-#ifdef SEPPIA_HIP_BACKEND
-    if (end_err != hipSuccess || captured.graph == nullptr) {
-        return {GraphReplay::fallback, hipGetErrorName(end_err)};
-    }
-#else
     if (end_err != cudaSuccess || captured.graph == nullptr) {
+        (void)cudaGetLastError();
         return {GraphReplay::fallback, cudaGetErrorName(end_err)};
     }
-#endif
 
-    detail::GraphExecHandle exec_guard;
-#ifdef SEPPIA_HIP_BACKEND
-    const hipError_t inst_err =
-        hipGraphInstantiateWithFlags(&exec_guard.exec, captured.graph, 0);
-    if (inst_err != hipSuccess || exec_guard.exec == nullptr) {
-        return {GraphReplay::fallback, hipGetErrorName(inst_err)};
-    }
-#else
+    GraphExecHandle exec_guard;
     const cudaError_t inst_err = cudaGraphInstantiate(&exec_guard.exec, captured.graph, 0);
     if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
+        (void)cudaGetLastError();
         return {GraphReplay::fallback, cudaGetErrorName(inst_err)};
     }
-#endif
 
-    auto& inserted = cache.insert(key, exec_guard.exec, make_payload());
-#ifdef SEPPIA_HIP_BACKEND
-    const hipGraphExec_t exec = exec_guard.release();
-    HIP_CHECK(hipGraphLaunch(exec, stream));
-#else
+    if (!launch_after_capture) {
+        const cudaError_t upload_err = cudaGraphUpload(exec_guard.exec, stream);
+        if (upload_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {GraphReplay::fallback, cudaGetErrorName(upload_err)};
+        }
+    }
+
+    auto& inserted = cache.insert(key, exec_guard.exec, make_payload(), stream);
     const cudaGraphExec_t exec = exec_guard.release();
-    CUDA_CHECK(cudaGraphLaunch(exec, stream));
-#endif
+    if (launch_after_capture) CUDA_CHECK(cudaGraphLaunch(exec, stream));
     if (out_entry) *out_entry = &inserted;
     return {GraphReplay::captured, nullptr};
 }
 
+}  // namespace detail
+
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
+GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                     cudaStream_t stream, RunFn&& run_capture,
+                                     MakePayloadFn&& make_payload,
+                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+    return detail::capture_into_cache(cache, key, stream, std::forward<RunFn>(run_capture),
+                                      std::forward<MakePayloadFn>(make_payload), true, out_entry);
+}
+
 template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
 GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     Stream stream, RunFn&& run_capture) {
+                                     cudaStream_t stream, RunFn&& run_capture) {
     return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture),
                              [] { return Payload{}; });
+}
+
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
+GraphCaptureResult capture_only(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                cudaStream_t stream, RunFn&& run_capture,
+                                MakePayloadFn&& make_payload,
+                                GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+    return detail::capture_into_cache(cache, key, stream, std::forward<RunFn>(run_capture),
+                                      std::forward<MakePayloadFn>(make_payload), false, out_entry);
+}
+
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
+GraphCaptureResult capture_only(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                cudaStream_t stream, RunFn&& run_capture) {
+    return capture_only(cache, key, stream, std::forward<RunFn>(run_capture),
+                        [] { return Payload{}; });
 }
 
 }

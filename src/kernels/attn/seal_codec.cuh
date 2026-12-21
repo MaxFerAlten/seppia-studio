@@ -58,14 +58,6 @@ __device__ __forceinline__ void unrotate_seal(float (&x)[4], int lane) {
     for (int e = 0; e < 4; ++e) x[e] *= seal_sign(4 * lane + e) * k_rsqrt_d;
 }
 
-__device__ __forceinline__ int seal_boundary_dev(int tokens) {
-    if (tokens < k_seal_sink + k_seal_eff_tail) {
-        return tokens < k_seal_sink ? (tokens > 0 ? tokens : 0) : k_seal_sink;
-    }
-    const int stage = ((tokens + k_seal_blk - 1) / k_seal_blk) * k_seal_blk;
-    return stage - k_seal_eff_tail;
-}
-
 template <int B_K, int B_V>
 struct SealTag {
     static constexpr int k_bk = B_K;
@@ -86,35 +78,28 @@ inline void dispatch_seal_format(kv::Format fmt, Fn&& fn) {
     }
 }
 
-template <int LutMode>
-__device__ __forceinline__ constexpr int seal_lut_bytes() {
-    return LutMode == 1 ? (512 * 32 * 2 * 2) : (1024 * 2);
-}
+inline constexpr int k_seal_lut_entries = 1024;
+inline constexpr int k_seal_lut_bytes = k_seal_lut_entries * 2;
 
-template <int LutMode>
-__device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
-    if constexpr (LutMode == 1) {
-        auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
-        for (int i = tid; i < 512 * 32; i += nt) {
-            const uint32_t p = static_cast<uint32_t>(i >> 5);
-            const uint32_t pair = static_cast<uint32_t>(cptc10_f16(2u * p)) |
-                                  (static_cast<uint32_t>(cptc10_f16(2u * p + 1u)) << 16);
-            lut32[i] = pair;
-        }
-    } else {
-        for (int w = tid; w < 1024; w += nt) {
-            lut[w] = cptc10_f16(static_cast<uint32_t>(w));
-        }
+__device__ __forceinline__ void fill_seal_lut(uint16_t* s_lut, int tid, int nt) {
+    for (int w = tid; w < k_seal_lut_entries; w += nt) {
+        s_lut[w] = cptc10_f16(static_cast<uint32_t>(w));
     }
 }
 
-template <int LutMode>
-__device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* lut, uint32_t w, int lane) {
-    if constexpr (LutMode == 1) {
-        // Bank (addr/4)%32 == lane with pairs packed per 4B bank word -> 0% bank conflicts.
-        return lut[((w >> 1) << 6) | (static_cast<uint32_t>(lane) << 1) | (w & 1u)];
-    } else {
-        return lut[w];
+__device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* s_lut, uint32_t w) {
+    return s_lut[w];
+}
+
+__device__ __forceinline__ void decode_seal_half_aux(const char* __restrict__ aux_half, int kv,
+                                                     int lane, float (&mu)[4]) {
+    const uint32_t u_pack =
+        __ldg(reinterpret_cast<const uint16_t*>(aux_half + kv * 64 + 2 * lane));
+    const float m_val =
+        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(aux_half + 128 + kv * 2)));
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        mu[e] = m_val * static_cast<float>(static_cast<int>((u_pack >> (4 * e)) & 0xFu) - 8);
     }
 }
 
@@ -130,9 +115,20 @@ __device__ __forceinline__ uint32_t extract_w10(uint32_t s0, uint32_t s1, uint32
     }
 }
 
-template <int B, int LutMode>
+template <int B>
+__device__ __forceinline__ uint32_t select_cptc_word(const uint32_t (&w)[B], int idx) {
+    if constexpr (B == 2) {
+        return (idx & 1) ? w[1] : w[0];
+    } else if constexpr (B == 3) {
+        return (idx == 0) ? w[0] : ((idx == 1) ? w[1] : w[2]);
+    } else {
+        return (idx < 2) ? ((idx == 0) ? w[0] : w[1]) : ((idx == 2) ? w[2] : w[3]);
+    }
+}
+
+template <int B>
 __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const uint32_t (&w1)[B],
-                                                  int ks, const uint16_t* lut, int lane,
+                                                  int ks, const uint16_t* s_lut, int lane,
                                                   uint32_t (&a)[4]) {
     const int base_lane = lane & ~3;
     const int t4 = lane & 3;
@@ -142,15 +138,19 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
     const int wi1 = (word0 + 1) % k_nw_tok;
     const int wi2 = (word0 + 2) % k_nw_tok;
 
-    const uint32_t k0_s0 = __shfl_sync(0xFFFFFFFFu, w0[wi0 % B], base_lane | (wi0 / B));
-    const uint32_t k0_s1 = __shfl_sync(0xFFFFFFFFu, w0[wi1 % B], base_lane | (wi1 / B));
-    const uint32_t k1_s0 = __shfl_sync(0xFFFFFFFFu, w1[wi0 % B], base_lane | (wi0 / B));
-    const uint32_t k1_s1 = __shfl_sync(0xFFFFFFFFu, w1[wi1 % B], base_lane | (wi1 / B));
+    const uint32_t k0_s0 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w0, wi0 % B), base_lane | (wi0 / B));
+    const uint32_t k0_s1 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w0, wi1 % B), base_lane | (wi1 / B));
+    const uint32_t k1_s0 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w1, wi0 % B), base_lane | (wi0 / B));
+    const uint32_t k1_s1 =
+        __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w1, wi1 % B), base_lane | (wi1 / B));
     uint32_t k0_s2 = 0u;
     uint32_t k1_s2 = 0u;
     if constexpr (B >= 3) {
-        k0_s2 = __shfl_sync(0xFFFFFFFFu, w0[wi2 % B], base_lane | (wi2 / B));
-        k1_s2 = __shfl_sync(0xFFFFFFFFu, w1[wi2 % B], base_lane | (wi2 / B));
+        k0_s2 = __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w0, wi2 % B), base_lane | (wi2 / B));
+        k1_s2 = __shfl_sync(0xFFFFFFFFu, select_cptc_word<B>(w1, wi2 % B), base_lane | (wi2 / B));
     }
 
     const int rel_base = (B * 16 * ks) - (32 * word0);
@@ -160,8 +160,8 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
     const int r3 = rel_base + B * (2 * t4 + 9);
 
     auto pack2 = [&](uint32_t s0, uint32_t s1, uint32_t s2, int ra, int rb) -> uint32_t {
-        const uint16_t ha = read_seal_lut<LutMode>(lut, extract_w10<B>(s0, s1, s2, ra), lane);
-        const uint16_t hb = read_seal_lut<LutMode>(lut, extract_w10<B>(s0, s1, s2, rb), lane);
+        const uint16_t ha = read_seal_lut(s_lut, extract_w10<B>(s0, s1, s2, ra));
+        const uint16_t hb = read_seal_lut(s_lut, extract_w10<B>(s0, s1, s2, rb));
         return static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16);
     };
 
@@ -172,9 +172,8 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
 }
 
 template <int B, l2::Evict E>
-__device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w0)[B],
-                                                   uint32_t (&w1)[B], uint32_t& sc_pair, int lane,
-                                                   uint64_t pol) {
+__device__ __forceinline__ void load_cptc_words(const char* blk, uint32_t (&w0)[B],
+                                                uint32_t (&w1)[B], int lane, uint64_t pol) {
     if constexpr (B == 4) {
         const uint4 u0 = ld_blk16<true, E>(blk + 16 * lane, pol);
         const uint4 u1 = ld_blk16<true, E>(blk + 512 + 16 * lane, pol);
@@ -195,11 +194,23 @@ __device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w
         w0[0] = u0.x; w0[1] = u0.y;
         w1[0] = u1.x; w1[1] = u1.y;
     }
+}
+
+template <int B>
+__device__ __forceinline__ uint32_t load_cptc_scales(const char* blk, int lane) {
     const int gid = lane >> 2;
     const auto* const sc = reinterpret_cast<const uint16_t*>(blk + B * 256);
     const uint16_t s0 = __ldg(sc + gid);
     const uint16_t s1 = __ldg(sc + gid + 8);
-    sc_pair = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
+    return static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
+}
+
+template <int B, l2::Evict E>
+__device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w0)[B],
+                                                   uint32_t (&w1)[B], uint32_t& sc_pair, int lane,
+                                                   uint64_t pol) {
+    load_cptc_words<B, E>(blk, w0, w1, lane, pol);
+    sc_pair = load_cptc_scales<B>(blk, lane);
 }
 
 template <int Ntn>
@@ -276,20 +287,16 @@ struct SealSoft {
     }
 };
 
-template <int B_K, int B_V, int Ntn, l2::Evict Evict, int LutMode, class QFragFn, class FixFn>
+template <int B_K, int B_V, int Ntn, l2::Evict Evict, class QFragFn, class FixFn>
 __device__ __forceinline__ void attend_seal_block_direct(
     const char* kb, const char* vb, const char* ab, uint64_t pol, const __half* qh_base, int qhs,
-    int n_qrows, float* s_dot_k, const uint16_t* lut, QFragFn&& qfrag, FixFn&& fix,
+    int n_qrows, float* s_dot_k, const uint16_t* s_lut, QFragFn&& qfrag, FixFn&& fix,
     SealSoft<Ntn>& st, int lane) {
     const int gid = lane >> 2;
     const int t4 = lane & 3;
 
-    uint32_t k0[B_K], k1[B_K];
-    uint32_t ks = 0u;
-    load_cptc_half_blk<B_K, Evict>(kb, k0, k1, ks, lane, pol);
     const uint32_t uk = __ldg(reinterpret_cast<const uint16_t*>(ab + 2 * lane));
-    const uint32_t mk_mv = __ldg(reinterpret_cast<const uint32_t*>(ab + 128));
-    const float mk = bf16_bits_to_f32(static_cast<uint16_t>(mk_mv & 0xFFFFu));
+    const float mk = bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(ab + 128)));
 
     float muk[4];
 #pragma unroll
@@ -297,6 +304,7 @@ __device__ __forceinline__ void attend_seal_block_direct(
         const int u = static_cast<int>((uk >> (4 * e)) & 0xFu);
         muk[e] = mk * static_cast<float>(u - 8);
     }
+#pragma unroll 1
     for (int row = 0; row < n_qrows; ++row) {
         const uint2 qv = *reinterpret_cast<const uint2*>(qh_base + row * qhs + 4 * lane);
         const float2 q01 = unpack_f16x2(qv.x);
@@ -307,19 +315,23 @@ __device__ __forceinline__ void attend_seal_block_direct(
     }
     __syncwarp();
 
+    uint32_t k0[B_K], k1[B_K];
+    load_cptc_words<B_K, Evict>(kb, k0, k1, lane, pol);
+
     float s[Ntn][4];
 #pragma unroll
     for (int nn = 0; nn < Ntn; ++nn) s[nn][0] = s[nn][1] = s[nn][2] = s[nn][3] = 0.0f;
 #pragma unroll
     for (int ksl = 0; ksl < 8; ++ksl) {
         uint32_t a[4];
-        decode_cptc_slice<B_K, LutMode>(k0, k1, ksl, lut, lane, a);
+        decode_cptc_slice<B_K>(k0, k1, ksl, s_lut, lane, a);
 #pragma unroll
         for (int nn = 0; nn < Ntn; ++nn) {
             mma_m16n8k16_f16(s[nn], a, qfrag(nn, ksl, 0), qfrag(nn, ksl, 1));
         }
     }
 
+    const uint32_t ks = load_cptc_scales<B_K>(kb, lane);
     const float ak0 = bf16_bits_to_f32(static_cast<uint16_t>(ks & 0xFFFFu));
     const float ak1 = bf16_bits_to_f32(static_cast<uint16_t>(ks >> 16));
 #pragma unroll
@@ -337,24 +349,23 @@ __device__ __forceinline__ void attend_seal_block_direct(
 
     st.update_max(s);
 
-    uint32_t v0[B_V], v1[B_V];
-    uint32_t vs = 0u;
-    load_cptc_half_blk<B_V, Evict>(vb, v0, v1, vs, lane, pol);
-    const uint32_t uv_lane = __ldg(reinterpret_cast<const uint16_t*>(ab + 64 + 2 * lane));
-
+    const uint32_t vs = load_cptc_scales<B_V>(vb, lane);
     const float av0 = bf16_bits_to_f32(static_cast<uint16_t>(vs & 0xFFFFu));
     const float av1 = bf16_bits_to_f32(static_cast<uint16_t>(vs >> 16));
     uint32_t pb[Ntn][2];
     float pj[Ntn][2];
     st.exp_weights_scaled(s, av0, av1, pb, pj);
 
-    const float mv = bf16_bits_to_f32(static_cast<uint16_t>(mk_mv >> 16));
+    uint32_t v0[B_V], v1[B_V];
+    load_cptc_words<B_V, Evict>(vb, v0, v1, lane, pol);
+    const uint32_t uv_lane = __ldg(reinterpret_cast<const uint16_t*>(ab + 64 + 2 * lane));
+
+    const float mv = bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(ab + 130)));
     const int uv_nib_sh = 4 * (gid & 3);
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) {
         uint32_t raw[4];
-        decode_cptc_slice<B_V, LutMode>(v0, v1, dt, lut, lane, raw);
-        // Transpose [16 keys x 16 dims] -> [16 dims x 16 keys] in registers via 4x movmatrix_x1.
+        decode_cptc_slice<B_V>(v0, v1, dt, s_lut, lane, raw);
         uint32_t av[4];
         av[0] = movmatrix_x1(raw[0]);
         av[1] = movmatrix_x1(raw[2]);
@@ -474,7 +485,7 @@ struct ViterbiWarpSmem {
     static constexpr int k_ns = 1 << (10 - B);
     static constexpr int k_bp_row_bytes = (B == 4) ? 32 : 64;
     static constexpr int k_cost_off = 0;
-    static constexpr int k_z_off = k_cost_off + (B == 2 ? 1 : 2) * k_ns * 4;
+    static constexpr int k_z_off = k_cost_off + 2 * k_ns * 4;
     static constexpr int k_bp_off = k_z_off + (B == 2 ? 0 : 128 * 4);
     static constexpr int k_bytes = k_bp_off + 128 * k_bp_row_bytes;
 };
@@ -482,7 +493,7 @@ struct ViterbiWarpSmem {
 template <int SmemRows>
 __device__ __host__ constexpr int seal_viterbi_b2_smem_bytes() {
     static_assert(SmemRows >= 16 && SmemRows <= 128 && (SmemRows % 16) == 0);
-    return 256 * 4 + SmemRows * 64;
+    return 2 * 256 * 4 + SmemRows * 64;
 }
 
 static_assert(ViterbiWarpSmem<2>::k_bytes == seal_viterbi_b2_smem_bytes<128>());
@@ -499,13 +510,13 @@ __device__ __forceinline__ void seal_precompute_cb_f32_b2(float (&cb_f)[32], int
 }
 
 template <bool WantBp>
-__device__ __forceinline__ uint32_t seal_dp_step_b2(float* cost_buf, const float (&cb_f)[32],
-                                                    float zd, int off_e, int off_o, int lane) {
-    // For B=2 (256 states), ((lane + 32*k) << 2) & 255 depends only on k&1.
-    // Two conflict-free LDS.128 loads replace 32 bank-conflicted scalar loads.
-    const float4 ce = *reinterpret_cast<const float4*>(cost_buf + off_e);
-    const float4 co = *reinterpret_cast<const float4*>(cost_buf + off_o);
-    __syncwarp();
+__device__ __forceinline__ uint32_t seal_dp_step_b2(const float* __restrict__ cur_cost,
+                                                    float* __restrict__ nxt_cost,
+                                                    const float (&cb_f)[32], float zd, int off_e,
+                                                    int off_o, int lane) {
+    // Double-buffered cur_cost/nxt_cost eliminates the mid-step barrier (1 __syncwarp per step).
+    const float4 ce = *reinterpret_cast<const float4*>(cur_cost + off_e);
+    const float4 co = *reinterpret_cast<const float4*>(cur_cost + off_o);
     uint32_t bp_pack = 0u;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -518,14 +529,11 @@ __device__ __forceinline__ uint32_t seal_dp_step_b2(float* cost_buf, const float
         const float c1 = fmaf(d1, d1, cur.y);
         const float c2 = fmaf(d2, d2, cur.z);
         const float c3 = fmaf(d3, d3, cur.w);
-        const bool lt1 = (c1 < c0);
-        const float m01 = lt1 ? c1 : c0;
-        const bool lt3 = (c3 < c2);
-        const float m23 = lt3 ? c3 : c2;
-        const bool lt23 = (m23 < m01);
-        cost_buf[lane + 32 * k] = lt23 ? m23 : m01;
+        const float m01 = fminf(c0, c1);
+        const float m23 = fminf(c2, c3);
+        nxt_cost[lane + 32 * k] = fminf(m01, m23);
         if constexpr (WantBp) {
-            const uint32_t best_p = lt23 ? (lt3 ? 3u : 2u) : (lt1 ? 1u : 0u);
+            const uint32_t best_p = (m23 < m01) ? ((c3 < c2) ? 3u : 2u) : ((c1 < c0) ? 1u : 0u);
             bp_pack |= (best_p << (2 * k));
         }
     }
@@ -534,27 +542,27 @@ __device__ __forceinline__ uint32_t seal_dp_step_b2(float* cost_buf, const float
 }
 
 __device__ __forceinline__ int seal_viterbi_b2_warmup(const float (&z_lane)[4],
-                                                      const float (&cb_f)[32], float* cost_buf,
-                                                      uint32_t* bp32, int off_e, int off_o,
-                                                      int lane) {
+                                                      const float (&cb_f)[32], float* cost0,
+                                                      float* cost1, uint32_t* bp32, int off_e,
+                                                      int off_o, int lane) {
 #pragma unroll
-    for (int k = 0; k < 8; ++k) cost_buf[lane + 32 * k] = 0.0f;
+    for (int k = 0; k < 8; ++k) cost0[lane + 32 * k] = 0.0f;
     __syncwarp();
 
 #pragma unroll 1
     for (int g4 = 29; g4 < 32; ++g4) {
-        (void)seal_dp_step_b2<false>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
-        (void)seal_dp_step_b2<false>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
-        (void)seal_dp_step_b2<false>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
-        (void)seal_dp_step_b2<false>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
+        (void)seal_dp_step_b2<false>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
+        (void)seal_dp_step_b2<false>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
+        (void)seal_dp_step_b2<false>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
+        (void)seal_dp_step_b2<false>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
     }
 #pragma unroll 1
     for (int g4 = 0; g4 < 3; ++g4) {
-        const uint32_t b0 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
-        const uint32_t b1 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
+        const uint32_t b0 = seal_dp_step_b2<true>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
+        const uint32_t b1 = seal_dp_step_b2<true>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
         bp32[(2 * g4 + 0) * 32 + lane] = b0 | (b1 << 16);
-        const uint32_t b2 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
-        const uint32_t b3 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
+        const uint32_t b2 = seal_dp_step_b2<true>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
+        const uint32_t b3 = seal_dp_step_b2<true>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
         bp32[(2 * g4 + 1) * 32 + lane] = b2 | (b3 << 16);
     }
     __syncwarp();
@@ -564,7 +572,7 @@ __device__ __forceinline__ int seal_viterbi_b2_warmup(const float (&z_lane)[4],
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int s = lane + 32 * k;
-        const float c = cost_buf[s];
+        const float c = cost0[s];
         if (c < best_end) {
             best_end = c;
             best_s = s;
@@ -594,25 +602,25 @@ __device__ __forceinline__ int seal_viterbi_b2_warmup(const float (&z_lane)[4],
 
 template <int SmemRows>
 __device__ __forceinline__ void seal_viterbi_b2_forward_smem(const float (&z_lane)[4],
-                                                             const float (&cb_f)[32],
-                                                             float* cost_buf, uint32_t* bp32,
+                                                             const float (&cb_f)[32], float* cost0,
+                                                             float* cost1, uint32_t* bp32,
                                                              int s_init, int off_e, int off_o,
                                                              int lane) {
     constexpr int k_smem_g4 = SmemRows / 4;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int s = lane + 32 * k;
-        cost_buf[s] = (s == s_init) ? 0.0f : 1e30f;
+        cost0[s] = (s == s_init) ? 0.0f : 1e30f;
     }
     __syncwarp();
 
 #pragma unroll 1
     for (int g4 = 0; g4 < k_smem_g4; ++g4) {
-        const uint32_t b0 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
-        const uint32_t b1 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
+        const uint32_t b0 = seal_dp_step_b2<true>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
+        const uint32_t b1 = seal_dp_step_b2<true>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
         bp32[(2 * g4 + 0) * 32 + lane] = b0 | (b1 << 16);
-        const uint32_t b2 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
-        const uint32_t b3 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
+        const uint32_t b2 = seal_dp_step_b2<true>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
+        const uint32_t b3 = seal_dp_step_b2<true>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
         bp32[(2 * g4 + 1) * 32 + lane] = b2 | (b3 << 16);
     }
     __syncwarp();
@@ -620,9 +628,9 @@ __device__ __forceinline__ void seal_viterbi_b2_forward_smem(const float (&z_lan
 
 template <int SmemRows>
 __device__ __forceinline__ int seal_viterbi_b2_tail_pack(const float (&z_lane)[4],
-                                                         const float (&cb_f)[32], float* cost_buf,
-                                                         uint32_t* dst_words, int s, int off_e,
-                                                         int off_o, int lane) {
+                                                         const float (&cb_f)[32], float* cost0,
+                                                         float* cost1, uint32_t* dst_words, int s,
+                                                         int off_e, int off_o, int lane) {
     constexpr int k_smem_g4 = SmemRows / 4;
     constexpr int k_reg_pairs = (128 - SmemRows) / 2;
     constexpr int k_hi_words = (128 - SmemRows) / 16;
@@ -632,11 +640,11 @@ __device__ __forceinline__ int seal_viterbi_b2_tail_pack(const float (&z_lane)[4
         for (int i = 0; i < k_reg_pairs; ++i) bp_hi[i] = 0u;
 #pragma unroll 1
         for (int g4 = k_smem_g4; g4 < 32; ++g4) {
-            const uint32_t b0 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
-            const uint32_t b1 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
+            const uint32_t b0 = seal_dp_step_b2<true>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[0], g4), off_e, off_o, lane);
+            const uint32_t b1 = seal_dp_step_b2<true>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[1], g4), off_e, off_o, lane);
             const uint32_t p01 = b0 | (b1 << 16);
-            const uint32_t b2 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
-            const uint32_t b3 = seal_dp_step_b2<true>(cost_buf, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
+            const uint32_t b2 = seal_dp_step_b2<true>(cost0, cost1, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[2], g4), off_e, off_o, lane);
+            const uint32_t b3 = seal_dp_step_b2<true>(cost1, cost0, cb_f, __shfl_sync(0xFFFFFFFFu, z_lane[3], g4), off_e, off_o, lane);
             const uint32_t p23 = b2 | (b3 << 16);
             const int r = g4 - k_smem_g4;
 #pragma unroll
@@ -700,14 +708,15 @@ __device__ __forceinline__ void seal_viterbi_warp_b2(const float (&z_lane)[4],
                                                      const float (&cb_f)[32], uint32_t* dst_words,
                                                      char* smem_warp, int lane) {
     static_assert(SmemRows >= 16 && SmemRows <= 128 && (SmemRows % 16) == 0);
-    auto* const cost_buf = reinterpret_cast<float*>(smem_warp);
-    auto* const bp32 = reinterpret_cast<uint32_t*>(smem_warp + 256 * 4);
+    auto* const cost0 = reinterpret_cast<float*>(smem_warp);
+    auto* const cost1 = cost0 + 256;
+    auto* const bp32 = reinterpret_cast<uint32_t*>(smem_warp + 2 * 256 * 4);
     const int off_e = (lane << 2) & 255;
     const int off_o = ((lane << 2) + 128) & 255;
-    const int s_init = seal_viterbi_b2_warmup(z_lane, cb_f, cost_buf, bp32, off_e, off_o, lane);
-    seal_viterbi_b2_forward_smem<SmemRows>(z_lane, cb_f, cost_buf, bp32, s_init, off_e, off_o, lane);
+    const int s_init = seal_viterbi_b2_warmup(z_lane, cb_f, cost0, cost1, bp32, off_e, off_o, lane);
+    seal_viterbi_b2_forward_smem<SmemRows>(z_lane, cb_f, cost0, cost1, bp32, s_init, off_e, off_o, lane);
     const int s_mid =
-        seal_viterbi_b2_tail_pack<SmemRows>(z_lane, cb_f, cost_buf, dst_words, s_init, off_e, off_o, lane);
+        seal_viterbi_b2_tail_pack<SmemRows>(z_lane, cb_f, cost0, cost1, dst_words, s_init, off_e, off_o, lane);
     seal_viterbi_b2_traceback_pack<SmemRows>(bp32, dst_words, s_mid, lane);
 }
 
@@ -886,6 +895,28 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
     __syncwarp();
 
     if (lane < 4 * B) dst_words[lane] = s_out[lane];
+}
+
+template <int B>
+__device__ __host__ constexpr int seal_step_viterbi_warp_bytes() {
+    if constexpr (B == 2) {
+        return seal_viterbi_b2_smem_bytes<80>();
+    } else {
+        return ViterbiWarpSmem<B>::k_bytes;
+    }
+}
+
+template <int B>
+__device__ __forceinline__ void seal_step_viterbi_encode(const float (&z)[4], uint32_t* dst_words,
+                                                         char* smc, int warp, int lane) {
+    char* const vit_smem = smc + warp * seal_step_viterbi_warp_bytes<B>();
+    if constexpr (B == 2) {
+        float cb_f[32];
+        seal_precompute_cb_f32_b2(cb_f, lane);
+        seal_viterbi_warp_b2<80>(z, cb_f, dst_words, vit_smem, lane);
+    } else {
+        seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
+    }
 }
 
 __device__ __forceinline__ void quantize_bms_mean(const float (&mu)[4], uint16_t& m_bf16,

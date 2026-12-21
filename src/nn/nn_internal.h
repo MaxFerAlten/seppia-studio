@@ -1,17 +1,11 @@
 #pragma once
 
-#ifdef SEPPIA_HIP_BACKEND
-#include "core/hip/check.h"
-#else
-#include "core/cuda/check.h"
-#endif
+#include "core/cuda_check.h"
 #include "nn/ctx.h"
 #include "nn/norm.h"
 #include "seppia/gpu_facts.h"
 
-#ifdef SEPPIA_HIP_BACKEND
-#include <hip/hip_runtime_api.h>
-#else
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_runtime_api.h>
 #endif
 
@@ -64,11 +58,7 @@ bool bind_scratch(Ctx& c, Ws& ws, const Wb& wb) {
     const bool alloc_ctr = (ws.counters == nullptr && wb.counter_bytes > 0);
     if (alloc_ctr) ctr = c.alloc_ws(wb.counter_bytes);
     if (c.is_measuring()) return false;
-#ifdef SEPPIA_HIP_BACKEND
-    if (alloc_ctr) HIP_CHECK(hipMemsetAsync(ctr.data, 0, ctr.bytes, c.stream));
-#else
     if (alloc_ctr) CUDA_CHECK(cudaMemsetAsync(ctr.data, 0, ctr.bytes, c.stream));
-#endif
     ws.scratch = scratch.data;
     ws.scratch_bytes = scratch.bytes;
     if (alloc_ctr) {

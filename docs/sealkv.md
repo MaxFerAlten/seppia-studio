@@ -41,11 +41,11 @@ The paper H100 kernel replicates its BF16 LUT 32 times across 128 KiB of shared 
 - `decode_seal` streams K and V half-blocks separately to eliminate register spills across `sm_86` and `sm_89` with `STACK:0 LOCAL:0`, decoding CPTC windows directly into `mma.m16n8k16` FP16 fragments and folding block means and per-token V scales in registers.
 - `prefill_seal` runs BF16 FlashAttention on chunk 0 and cooperatively decodes 4 sealed blocks per CTA stage across 8 warps on continuation chunks.
 - `seal_step` runs once at the top of `Decoder::decode`, reads `*pos_dev` on device with zero host sync, and captures cleanly inside CUDA graphs.
-- `State` appends the 12 MiB sink and ring buffers to `checkpoint_parts`, giving bit-exact prefix extend, GPU checkpoint, and host-RAM or NVMe parking compatibility with zero changes to `src/tier/` or `src/engine/cuda/session.cpp`.
+- `State` appends the 12 MiB sink and ring buffers to `checkpoint_parts`, giving bit-exact prefix extend, GPU checkpoint, and host-RAM or NVMe parking compatibility with zero changes to `src/tier/` or `src/engine/session.cpp`.
 
 ## Verified Quality on Inkling-2-Mini
 
-Measured on RTX 4090 against unquantized BF16 with `dense=int8`. Short-suite fidelity uses `scripts/quality_gate.py`. Long-context logit fidelity uses `seppia validate` across two 3.5K-token prompts plus 16 greedy decode steps where over 90 percent of KV tokens reside in the sealed interior.
+Measured on RTX 4090 against unquantized BF16 with `dense=int8`. Short-suite and long-context logit fidelity use `seppia validate` across two 3.5K-token prompts plus 16 greedy decode steps where over 90 percent of KV tokens reside in the sealed interior.
 
 | Format | Bits / Val | Short Mean KL | 4K Mean KL | 4K Max KL | 4K Top-1 | 4K RMSE | 4K Cosine | Spec Width-1 Violations | 32K Needle |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
@@ -79,3 +79,15 @@ Measured apples-to-apples on RTX 4090 with `Inkling-2-Mini`, `dense=int8`, `--dr
 | `seal2` plain `--ctx auto:2000000` | 1,381,328 | 23,831 MiB | 733 MiB | 12,703.3 tok/s prefill, 187.5 tok/s @ 4K |
 | `seal2` plain `--ctx 1400000` | 1,400,000 | 23,911 MiB | 653 MiB | 12,762.5 tok/s prefill, 187.5 tok/s @ 4K |
 | `seal3` plain `--ctx 1000256` | 1,000,256 | 23,975 MiB | 589 MiB | 12,761.9 tok/s prefill, 187.8 tok/s @ 4K |
+
+## Qwen4-35B-A3B SealKV
+
+Qwen4-35B-A3B is a 40-layer hybrid architecture with **10 full GQA+QSA attention layers** (`2` KV heads × `256` head dim) and **30 Gated DeltaNet (GDN) linear-attention layers** that carry fixed-size recurrent state rather than growing KV caches. Only the 10 full-attention layers allocate SealKV storage, keeping long-context VRAM growth small even at 224K+ tokens.
+
+- **Unified tail-ring backup/restore:** Wide speculative verification and rollback share a single templated `gqa_seal_win_copy_kernel` (`src/kernels/attn/gqa_decode.cu`) to snapshot and restore the rotated BF16 SealKV tail window across all 10 full layers inside captured CUDA graphs with zero host synchronization.
+- **Measured `v0.7.0` `UD-IQ4_XS` with `kv=seal2`:**
+
+| GPU | Context | Peak VRAM | Plain Decode @ 224K | DFlash2 Code | Warm TTFT |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090 | 224K | 20.48 GiB | 233.2 tok/s | 883.7 tok/s | 35 ms |
+| RTX PRO 6000 Blackwell | 224K | 21.09 GiB | 308.8 tok/s | 1,088.9 tok/s | — |

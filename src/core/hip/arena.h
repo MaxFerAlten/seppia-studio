@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/layout.h"
+#include "core/layout.h"
 
 #include <cstddef>
 

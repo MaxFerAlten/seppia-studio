@@ -3,9 +3,9 @@
 #include "core/hip/check.h"
 #include "core/hip/memory.h"
 #include "core/hip/stream.h"
-#include "core/host/perf.h"
+#include "core/perf.h"
 #include "tier/hip/internal.h"
-#include "tier/host/slab.h"
+#include "tier/slab.h"
 
 #include <hip/hip_runtime_api.h>
 

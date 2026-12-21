@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kernels/common_hip/dp4a.cuh"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/common_hip/arch.cuh"
 #include "kernels/common_hip/convert.cuh"
 #include "kernels/common_hip/fp8x.cuh"

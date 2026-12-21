@@ -1,9 +1,9 @@
 #include "core/hip/check.h"
 #include "core/hip/uploader.h"
-#include "core/host/check.h"
-#include "core/host/checkpoint.h"
-#include "core/host/log.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/checkpoint.h"
+#include "core/log.h"
+#include "core/math.h"
 #include "models/mistral5/kernels/m5.h"
 #include "models/mistral5/mistral5_internal.h"
 

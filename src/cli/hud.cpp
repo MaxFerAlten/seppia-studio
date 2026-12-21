@@ -1,11 +1,12 @@
 #include "cli/hud.h"
 
 #include "cli/sfumato_ui.h"
-#include "core/host/log.h"
-#include "core/host/os.h"
-#include "core/host/perf.h"
+#include "core/log.h"
+#include "core/os.h"
+#include "core/perf.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
+#include "serve/i18n.h"
 
 #include <algorithm>
 #include <atomic>
@@ -219,42 +220,59 @@ std::string format_draft_line(const HudState& state, bool color) {
 }
 
 std::string format_status_line(const HudState& state, bool color) {
+    const serve::HudLabels& lbl = serve::hud_labels(state.lang);
     char buf[128];
     std::string line = " ";
     line += color ? std::string(palette::sfumato_mark) : std::string(".:=#");
     line += ' ';
 
     if (!state.in_flight.active) {
-        tint(line, color, palette::smoke500, "idle      ");
-        tint(line, color, palette::smoke500, "waiting for request");
+        std::string idle_pad(lbl.idle);
+        if (idle_pad.size() < 10) idle_pad.append(10 - idle_pad.size(), ' ');
+        else idle_pad += ' ';
+        tint(line, color, palette::smoke500, idle_pad);
+        tint(line, color, palette::smoke500, lbl.waiting);
         return line;
     }
 
     const HudInFlight& f = state.in_flight;
     if (!f.prefilled) {
-        tint(line, color, palette::bone100, "prefill   ");
-        const bool has_est = f.rate_tok_s > 0.0 && f.prompt_tokens > 0;
-        double est_frac = 0.0;
-        if (has_est) {
-            est_frac = std::clamp((f.elapsed_s * f.rate_tok_s) /
-                                      static_cast<double>(f.prompt_tokens),
-                                  0.0, 0.99);
-            line += sfumato_bar(static_cast<float>(est_frac), k_bar_width, color);
+        std::string pre_pad(lbl.prefill);
+        if (pre_pad.size() < 10) pre_pad.append(10 - pre_pad.size(), ' ');
+        else pre_pad += ' ';
+        tint(line, color, palette::bone100, pre_pad);
+        const bool has_exact = f.prefill_total > 0;
+        const bool has_est = !has_exact && f.rate_tok_s > 0.0 && f.prompt_tokens > 0;
+        double frac = 0.0;
+        if (has_exact) {
+            frac = std::clamp(static_cast<double>(f.prefill_done) /
+                                  static_cast<double>(f.prefill_total),
+                              0.0, 1.0);
+            line += sfumato_bar(static_cast<float>(frac), k_bar_width, color);
+        } else if (has_est) {
+            frac = std::clamp((f.elapsed_s * f.rate_tok_s) /
+                                  static_cast<double>(f.prompt_tokens),
+                              0.0, 0.99);
+            line += sfumato_bar(static_cast<float>(frac), k_bar_width, color);
         } else {
             line += sfumato_wave_bar(f.elapsed_s, k_bar_width, color);
         }
         line += "   ";
-        if (f.reused_tokens > 0) {
+        if (has_exact) {
             tint(line, color, palette::smoke300,
-                 "cache " + format_commas(f.reused_tokens) + " / " +
+                 format_commas(f.prefill_done) + " / " + format_commas(f.prefill_total) +
+                     " tok");
+        } else if (f.reused_tokens > 0) {
+            tint(line, color, palette::smoke300,
+                 std::string(lbl.cache) + " " + format_commas(f.reused_tokens) + " / " +
                      format_commas(f.prompt_tokens));
         } else {
             tint(line, color, palette::smoke300, format_commas(f.prompt_tokens) + " tok");
         }
-        if (has_est) {
+        if (has_exact || has_est) {
             append_sep(line, color);
-            std::snprintf(buf, sizeof(buf), "~%.0f%% est", 100.0 * est_frac);
-            tint(line, color, palette::smoke400, buf);
+            std::snprintf(buf, sizeof(buf), has_exact ? "%.0f%%" : "~%.0f%% est", 100.0 * frac);
+            tint(line, color, has_exact ? palette::bone100 : palette::smoke400, buf);
         }
         append_sep(line, color);
         std::snprintf(buf, sizeof(buf), "%.1f s", f.elapsed_s);
@@ -264,7 +282,10 @@ std::string format_status_line(const HudState& state, bool color) {
 
     const double decode_s = std::max(f.elapsed_s - f.prefill_s, 0.001);
     const double tok_s = static_cast<double>(f.generated_tokens) / decode_s;
-    tint(line, color, palette::bone100, "decode    ");
+    std::string dec_pad(lbl.decode);
+    if (dec_pad.size() < 10) dec_pad.append(10 - dec_pad.size(), ' ');
+    else dec_pad += ' ';
+    tint(line, color, palette::bone100, dec_pad);
     std::snprintf(buf, sizeof(buf), "%d tok", f.generated_tokens);
     tint(line, color, palette::bone100, buf);
     append_sep(line, color);
@@ -276,7 +297,8 @@ std::string format_status_line(const HudState& state, bool color) {
     if (f.reused_tokens > 0) {
         append_sep(line, color);
         tint(line, color, palette::smoke500,
-             "cache " + format_commas(f.reused_tokens) + " / " + format_commas(f.prompt_tokens));
+             std::string(lbl.cache) + " " + format_commas(f.reused_tokens) + " / " +
+                 format_commas(f.prompt_tokens));
     }
     return line;
 }
@@ -310,21 +332,26 @@ std::string format_message_line(const HudMessage& m, bool color) {
 }
 
 std::string format_footer_line(const HudState& state, bool color) {
+    const serve::HudLabels& lbl = serve::hud_labels(state.lang);
     const double pct = state.total > 0 ? 100.0 * static_cast<double>(state.truncated) /
                                              static_cast<double>(state.total)
                                        : 0.0;
-    char buf[96];
+    char buf[160];
     std::string line = " ";
-    std::snprintf(buf, sizeof(buf), "%zu requests", state.total);
+    std::snprintf(buf, sizeof(buf), "%zu %.*s", state.total, static_cast<int>(lbl.requests.size()),
+                  lbl.requests.data());
     tint(line, color, palette::smoke400, buf);
     append_sep(line, color);
-    std::snprintf(buf, sizeof(buf), "median %.0f tok/s", state.median_tok_s);
+    std::snprintf(buf, sizeof(buf), "%.*s %.0f tok/s", static_cast<int>(lbl.median.size()),
+                  lbl.median.data(), state.median_tok_s);
     tint(line, color, palette::smoke400, buf);
     append_sep(line, color);
-    std::snprintf(buf, sizeof(buf), "truncated %zu (%.0f%%)", state.truncated, pct);
+    std::snprintf(buf, sizeof(buf), "%.*s %zu (%.0f%%)", static_cast<int>(lbl.truncated.size()),
+                  lbl.truncated.data(), state.truncated, pct);
     tint(line, color, state.truncated > 0 ? palette::warn : palette::smoke500, buf);
     append_sep(line, color);
-    std::snprintf(buf, sizeof(buf), "cancelled %zu", state.cancelled);
+    std::snprintf(buf, sizeof(buf), "%.*s %zu", static_cast<int>(lbl.cancelled.size()),
+                  lbl.cancelled.data(), state.cancelled);
     tint(line, color, state.cancelled > 0 ? palette::err : palette::smoke500, buf);
     return line;
 }
@@ -345,8 +372,17 @@ std::string format_hud(const HudState& state, bool color, std::size_t rows, int 
     out += '\n';
 
     std::string tbl_hdr;
-    tint(tbl_hdr, color, palette::smoke500,
-         " time           prompt   prefill     out    tok/s  accept   ttft  finish");
+    const serve::HudLabels& lbl = serve::hud_labels(state.lang);
+    if (state.lang.empty() || state.lang == "en") {
+        tint(tbl_hdr, color, palette::smoke500,
+             " time           prompt   prefill     out    tok/s  accept   ttft  finish");
+    } else {
+        std::string row = " " + std::string(lbl.time) + "   " + std::string(lbl.prompt) + "   " +
+                          std::string(lbl.prefill) + "   " + std::string(lbl.out) + "   tok/s   " +
+                          std::string(lbl.accept) + "   " + std::string(lbl.ttft) + "   " +
+                          std::string(lbl.finish);
+        tint(tbl_hdr, color, palette::smoke500, row);
+    }
     append_line(out, tbl_hdr, term_cols);
 
     const std::size_t shown = std::min(rows, state.recent.size());
@@ -385,6 +421,12 @@ void HudTracker::feed(std::string_view word, std::string_view fields) {
         return;
     }
 
+    if (word == "prefill") {
+        if (!state_.in_flight.active) return;
+        state_.in_flight.prefill_done = field_int(fields, "done");
+        state_.in_flight.prefill_total = field_int(fields, "total");
+        return;
+    }
     if (word == "prefilled") {
         state_.in_flight.prefilled = true;
         state_.in_flight.reused_tokens = field_int(fields, "reused");
@@ -577,15 +619,16 @@ struct Hud::Impl {
 
     void note_perf(const perf::Summary& s) {
         std::lock_guard<std::mutex> lk(mu);
-        tracker.note_accept(s.spec_rounds > 0 ? static_cast<double>(s.spec_accepted_tokens) /
-                                                    static_cast<double>(s.spec_rounds)
-                                              : 0.0);
+        tracker.note_accept(s.spec_rounds > 0
+                                ? static_cast<double>(s.spec_accepted_tokens + s.spec_rounds) /
+                                      static_cast<double>(s.spec_rounds)
+                                : 0.0);
     }
 
     void note_log(std::string_view word, std::string_view fields) {
         std::lock_guard<std::mutex> lk(mu);
         if (word == "start") started = std::chrono::steady_clock::now();
-        if (word == "prefilled" || word == "decode") {
+        if (word == "prefill" || word == "prefilled" || word == "decode") {
             tracker.tick(std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
                              .count());
         }

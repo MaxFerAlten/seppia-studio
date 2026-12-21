@@ -2,7 +2,7 @@
 
 #include "core/hip/memory.h"
 #include "core/hip/stream.h"
-#include "core/host/os.h"
+#include "core/os.h"
 
 #include <array>
 #include <condition_variable>

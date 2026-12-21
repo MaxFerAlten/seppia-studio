@@ -1,6 +1,6 @@
 #include "core/hip/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/moe_hip/cache.h"
 
 #include <hip/hip_runtime.h>

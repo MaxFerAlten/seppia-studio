@@ -1,7 +1,7 @@
 #include "seppia/gpu.h"
 
 #include "core/hip/check.h"
-#include "core/host/os.h"
+#include "core/os.h"
 #include "gpu/hip/hip_facts.h"
 
 #include <hip/hip_runtime.h>

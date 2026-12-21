@@ -2,8 +2,8 @@
 
 #include "core/hip/check.h"
 #include "core/hip/memory.h"
-#include "core/host/os.h"
-#include "core/host/perf.h"
+#include "core/os.h"
+#include "core/perf.h"
 #include "tier/hip/internal.h"
 #include "tier/host/disk.h"
 

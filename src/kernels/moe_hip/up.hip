@@ -1,7 +1,7 @@
 #include "kernels/common_hip/dp4a.cuh"
 #include "hip/hip_runtime.h"
 #include "core/hip/check.h"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/moe_hip/moe_device.cuh"
 
 #include <algorithm>

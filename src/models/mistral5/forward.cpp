@@ -1,5 +1,5 @@
 #include "core/hip/check.h"
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/blas_hip/blas.h"
 #include "models/mistral5/kernels/m5.h"
 #include "models/mistral5/mistral5_internal.h"

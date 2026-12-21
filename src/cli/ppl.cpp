@@ -2,8 +2,8 @@
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
 #include "cli/ppl_eval.h"
-#include "core/host/math.h"
-#include "engine/cuda/validate.h"
+#include "core/math.h"
+#include "engine/validate.h"
 #include "seppia/engine.h"
 #include "text/tokenizer.h"
 
@@ -324,7 +324,7 @@ int ppl(int argc, char** argv) {
         if (!validate_ppl_args(ap, opt, args)) return 2;
 
         opt.overrides.drafter = draft::Kind::none;
-        if (!ap.given("--vision")) opt.overrides.has_vision = false;
+        if (!ap.given("--vision")) opt.overrides.vision_mode = gpu::VisionMode::off;
 
         const std::vector<ppl_eval::CorpusDoc> docs = ppl_eval::load_corpus(args.corpus_path);
         const std::vector<std::string> filters = ppl_eval::split_csv(args.domains_filter);

@@ -1,7 +1,9 @@
 #include "models/qwen4/probe.h"
 
-#include "models/common/probe_helpers.h"
-#include "models/qwen4/prompt_format.h"
+#include "models/common/footprint.h"
+#include "models/common/probe.h"
+#include "models/qwen4/arch.h"
+#include "models/qwen4/prompt.h"
 
 #include <cstdint>
 
@@ -48,13 +50,21 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     }
     cfg.ple_image_token_id =
         json_int(root, "image_token_id", json_int(text, "image_token_id", cfg.ple_image_token_id));
-    if (text.contains("mtp") && text["mtp"].is_object()) cfg.has_mtp = true;
+    if (text.contains("mtp") && text["mtp"].is_object()) {
+        cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(3, cfg.max_mtp_depth);
+    }
     finalize_standard_transformer(&view, cfg);
 }
 
 void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const int nextn = gguf_int(file, pfx, "nextn_predict_layers", 0);
-    if (nextn > 0 && cfg.num_layers > nextn) cfg.num_layers -= nextn;
+    if (nextn > 0) {
+        if (cfg.num_layers > nextn) cfg.num_layers -= nextn;
+        cfg.num_nextn_predict_layers = nextn;
+        cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(3, nextn);
+    }
 
     cfg.shared_inter_size = gguf_int(file, pfx, "expert_shared_feed_forward_length", cfg.shared_inter_size);
     cfg.hc_count = gguf_int(file, pfx, "hyper_connection.count", cfg.hc_count);
@@ -90,6 +100,103 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     finalize_standard_transformer(nullptr, cfg);
 }
 
+gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
+    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
+                                 in.ple_path, in.drafter_path, in.has_drafter,
+                                 in.use_pruned_unembed);
+    fp.supports_nvme_experts = false;
+    bool is_safetensors = false;
+    if (!in.model_path.empty()) {
+        try {
+            is_safetensors = checkpoint::Bundle(in.model_path).gguf() == nullptr;
+        } catch (...) {
+        }
+    }
+    const weights::DenseFormat dense_fmt = in.profile.precision.dense;
+    if (is_safetensors &&
+        (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
+         dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::int4)) {
+        const int hidden = cfg.hidden > 0 ? cfg.hidden : k_hidden;
+        const int idx_qh = cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : k_idx_q_heads;
+        const int idx_kvh = cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
+        const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+        const std::size_t idx_elems =
+            static_cast<std::size_t>(num_full_layers(cfg)) *
+            static_cast<std::size_t>((idx_qh + idx_kvh) * idx_hd) *
+            static_cast<std::size_t>(hidden);
+        std::size_t ple_elems = 0;
+        if (cfg.ple_layer_idx >= 0) {
+            const int hc = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
+            const int ple_dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
+            ple_elems = static_cast<std::size_t>(hc * hidden + hidden) *
+                        static_cast<std::size_t>(ple_dim);
+        }
+        const std::size_t bf16_bytes = (idx_elems + ple_elems) * sizeof(uint16_t);
+        fp.static_dense_bytes +=
+            (dense_fmt == weights::DenseFormat::int4) ? (bf16_bytes * 3u / 4u) : (bf16_bytes / 2u);
+    }
+    const bool has_fp8 =
+        in.facts.cc_major > 0
+            ? in.facts.has_fp8
+            : (in.profile.precision.kv == kv::Format::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::fp8 ||
+               in.profile.precision.dense == weights::DenseFormat::mxfp8);
+    const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
+    fp.default_kv_format = default_kv;
+    fp.prefer_default_kv_format = true;
+    const std::size_t full_layers = static_cast<std::size_t>(num_full_layers(cfg));
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = default_kv;
+        if (!is_supported_kv_format(fmt)) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const int page_tokens = kernels::attn::k_kv_page_tokens;
+        const std::size_t page_bytes =
+            full_layers * single_layer_kv_bytes(fmt, page_tokens, cfg).sum();
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = page_tokens,
+            .bytes_per_page = page_bytes,
+            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+        };
+    }
+    const std::size_t gdn_b =
+        static_cast<std::size_t>(num_gdn_layers(cfg)) *
+        (2u * math::align_up(gdn_conv_layer_elems(cfg), std::size_t{64}) +
+         math::align_up(gdn_rec_layer_elems(cfg), std::size_t{64})) *
+        sizeof(float);
+    const std::size_t ple_b =
+        cfg.ple_layer_idx >= 0
+            ? math::align_up(ple_conv_state_bytes(cfg) / sizeof(float), std::size_t{64}) *
+                  sizeof(float)
+            : std::size_t{0};
+    const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
+                                        ? in.profile.precision.kv
+                                        : fp.default_kv_format;
+    const std::size_t seal_b =
+        kv::is_sealed(probe_kv_fmt)
+            ? full_layers * 2u *
+                  (math::align_up(kv::seal_sink_visit_bytes(cfg), std::size_t{256}) +
+                   math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}))
+            : std::size_t{0};
+    const int ratio =
+        cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    const std::size_t tail_b =
+        full_layers *
+        math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
+                       std::size_t{64}) *
+        sizeof(float);
+    const std::size_t ckpt_bytes = gdn_b + ple_b + seal_b + tail_b;
+    fp.has_slot_checkpoints = (num_gdn_layers(cfg) > 0 || cfg.ple_layer_idx >= 0);
+    fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
+    return fp;
+}
+
 }
 
 const Family& family() noexcept {
@@ -101,6 +208,16 @@ const Family& family() noexcept {
         .parse_json = &parse_json,
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
+        .probe_footprint = &probe_qwen4_footprint,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::mtp,
+                .default_drafter_requires_mtp = true,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = false,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
     };
     return k_family;
 }

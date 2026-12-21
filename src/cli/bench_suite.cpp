@@ -1,7 +1,7 @@
 #include "cli/bench_suite.h"
 
-#include "core/host/os.h"
-#include "core/host/parse.h"
+#include "core/os.h"
+#include "core/parse.h"
 
 #include <algorithm>
 #include <cctype>
@@ -309,7 +309,7 @@ std::string format_window_label(int tokens) {
 std::filesystem::path cache_dir(const std::filesystem::path& explicit_dir) {
     if (!explicit_dir.empty()) return explicit_dir;
     const std::string env_cache = os::env_var("LLM_SERVING_BENCH_CACHE");
-    if (!env_cache.empty()) return std::filesystem::path(env_cache);
+    if (!env_cache.empty()) return os::path_from_utf8(env_cache);
     const std::filesystem::path home = os::home_dir();
     if (home.empty()) {
         throw std::runtime_error("HOME is not set; pass --bench-dir or set LLM_SERVING_BENCH_CACHE");

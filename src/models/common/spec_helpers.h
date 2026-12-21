@@ -12,8 +12,8 @@ namespace cuda = hip;
 #else
 #include "core/cuda/check.h"
 #endif
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 #ifdef SEPPIA_HIP_BACKEND
 #include "kernels/head_hip/head.h"
 #else

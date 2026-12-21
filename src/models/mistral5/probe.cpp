@@ -1,6 +1,6 @@
 #include "models/mistral5/probe.h"
 
-#include "core/host/gguf.h"
+#include "core/gguf.h"
 #include "models/common/probe_helpers.h"
 #include "models/mistral5/arch.h"
 #include "models/mistral5/prompt_format.h"
