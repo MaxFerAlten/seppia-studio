@@ -369,6 +369,7 @@ Accepts all [Engine](#2-engine--model-loading-flags) flags (drafter forced to `n
 |---|---|---|---|
 | `--corpus FILE`, `--file` | — | *(required)* | JSON corpus (`[{domain, text\|token_ids}]`) or plain text file (`--file` is an alias) |
 | `--out PATH`, `--json` | — | — | Write per-domain and per-document JSON metrics to `PATH` (`--json` is an alias) |
+| `--dump-nll PATH` | — | — | Write per-token NLL JSONL (`doc`, `pos`, `target`, `logprob`, `nll`) for paired cross-engine comparison |
 | `--window N` | — | Model `--ctx` | Sliding-window context length (`>= 0`, clamped to `[2, max_ctx]`) |
 | `--stride N` | — | `window / 2` | Sliding-window stride for sequences longer than `--window` (`>= 0`) |
 | `--max-tokens N` | — | `0` (unlimited) | Cap total scored tokens across the corpus (`>= 0`) |
