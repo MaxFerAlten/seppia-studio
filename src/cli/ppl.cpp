@@ -15,9 +15,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -30,6 +32,7 @@ namespace {
 struct PplArgs {
     std::string corpus_path;
     std::string out_path;
+    std::string dump_nll_path;
     std::string domains_filter;
     int window = 0;
     int stride = 0;
@@ -76,6 +79,8 @@ void bind_ppl_flags(ArgParser& ap, EngineFlags& ef, PplArgs& args) {
     ap.option("--out", "PATH", "write per-domain and per-document JSON metrics to PATH",
               &args.out_path);
     ap.alias("--json", "--out");
+    ap.option("--dump-nll", "PATH", "write per-token NLL JSONL (doc, pos, target, logprob, nll) to PATH",
+              &args.dump_nll_path);
     ap.option("--window", "N", "sliding-window context length (default: model --ctx)",
               &args.window);
     ap.option("--stride", "N", "sliding-window stride for sequences > window (default: window/2)",
@@ -135,21 +140,29 @@ void validate_token_ids(std::span<const int32_t> ids, int vocab_size, std::strin
 }
 
 DocScore score_spans(validate::LogitsSession& session, std::span<const int32_t> ids,
-                     std::span<const ppl_eval::EvalSpan> spans) {
+                     std::span<const ppl_eval::EvalSpan> spans, std::ostream* nll_dump,
+                     const std::string& doc_id) {
     DocScore out;
-    auto record = [&](const std::vector<float>& logits, int32_t target) {
-        out.nll.add(ppl_eval::cross_entropy_nll(logits, target));
+    auto record = [&](const std::vector<float>& logits, int32_t target, std::size_t pos) {
+        const double nll = ppl_eval::cross_entropy_nll(logits, target);
+        out.nll.add(nll);
         ++out.scored_tokens;
+        if (nll_dump != nullptr) {
+            *nll_dump << nlohmann::ordered_json{{"doc", doc_id}, {"pos", pos}, {"target", target},
+                                                {"logprob", -nll}, {"nll", nll}}
+                             .dump()
+                      << '\n';
+        }
     };
     for (const ppl_eval::EvalSpan& sp : spans) {
         const std::size_t prefix_len = sp.start_t - sp.win_start;
         std::vector<float> logits = session.prefill_logits(ids.subspan(sp.win_start, prefix_len));
         out.prefill_tokens += prefix_len;
-        record(logits, ids[sp.start_t]);
+        record(logits, ids[sp.start_t], sp.start_t);
         for (std::size_t t = sp.start_t + 1; t < sp.win_end; ++t) {
             const int rel_pos = static_cast<int>((t - 1) - sp.win_start);
             logits = session.decode_logits(ids[t - 1], rel_pos);
-            record(logits, ids[t]);
+            record(logits, ids[t], t);
         }
     }
     return out;
@@ -166,9 +179,17 @@ std::optional<text::Tokenizer> load_tokenizer_if_needed(
     return std::nullopt;
 }
 
+std::ofstream open_nll_dump(const std::string& path) {
+    std::ofstream out;
+    if (path.empty()) return out;
+    out.open(path, std::ios::out | std::ios::trunc);
+    if (!out) throw std::runtime_error("seppia ppl: cannot open --dump-nll: " + path);
+    return out;
+}
+
 EvalResult evaluate_corpus(const Options& opt, const PplArgs& args,
                            std::span<const ppl_eval::CorpusDoc> docs,
-                           std::span<const std::string> filters) {
+                           std::span<const std::string> filters, std::ostream* nll_dump) {
     const std::optional<text::Tokenizer> tok =
         load_tokenizer_if_needed(opt.model_path, docs, filters);
     validate::LogitsSession session(opt);
@@ -206,7 +227,7 @@ EvalResult evaluate_corpus(const Options& opt, const PplArgs& args,
         if (spans.empty()) continue;
 
         validate_token_ids(ids, res.vocab_size, doc.id);
-        const DocScore sc = score_spans(session, ids, spans);
+        const DocScore sc = score_spans(session, ids, spans, nll_dump, doc.id);
         const uint64_t doc_digest = ppl_eval::digest_tokens(ids);
         res.corpus_digest = math::hash_combine(res.corpus_digest, doc_digest);
         ++res.total_docs;
@@ -307,7 +328,9 @@ int ppl(int argc, char** argv) {
 
         const std::vector<ppl_eval::CorpusDoc> docs = ppl_eval::load_corpus(args.corpus_path);
         const std::vector<std::string> filters = ppl_eval::split_csv(args.domains_filter);
-        EvalResult res = evaluate_corpus(opt, args, docs, filters);
+        std::ofstream nll_dump = open_nll_dump(args.dump_nll_path);
+        EvalResult res = evaluate_corpus(opt, args, docs, filters,
+                                         args.dump_nll_path.empty() ? nullptr : &nll_dump);
         if (res.total_tokens == 0) {
             std::fprintf(stderr, "seppia ppl: no scoreable tokens found in %s\n",
                          args.corpus_path.c_str());
