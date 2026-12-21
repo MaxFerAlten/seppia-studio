@@ -44,6 +44,8 @@ One of the fastest LLM inference engines in the world — bare-metal C++20 &amp;
 
 All `v0.8.0` runs use CUDA Graphs + Mega-Graph on, `0` register spills across `sm_86`/`sm_89`/`sm_120a` (`cu128` & `cu134`), `0.00 MiB` VRAM leak, `temperature=0.0`, and [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3` ([`benchmark/bench.py`](benchmark/bench.py), full JSONs in [`benchmark/metrics.json`](benchmark/metrics.json)). All throughput numbers are **tok/s**.
 
+Cross-engine perplexity parity: [`benchmark/ppl_compare.py`](benchmark/ppl_compare.py) scores one shared corpus through `seppia ppl` and an external engine (ds4 `--perplexity-file`) with identical methodology (32-token unscored prefix, full-context teacher forcing, no sliding window), and [`benchmark/ppl_token_diff.py`](benchmark/ppl_token_diff.py) pairs the per-token NLL dumps (`seppia ppl --dump-nll`) across engines to separate kernel rounding noise from systematic bias. Used to validate the mistral5/NemoChonk-Nano-95B path three ways (seppia HIP fork vs ds4-studio vs upstream ds4): all engines agree within symmetric rounding noise (paired t=-0.91, Pearson 0.9998, identical tokenization). See `python3 benchmark/ppl_compare.py --help`.
+
 ### Qwen4-35B-A3B — RTX 4090 (`sm_89`, 24 GiB, `UD-IQ4_XS`)
 
 <p align="center">
