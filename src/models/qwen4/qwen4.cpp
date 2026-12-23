@@ -8,7 +8,11 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
+#ifndef SEPPIA_HIP_BACKEND
+// No moe_hip mirror for nvfp4_decode yet; the nvfp4 decode path is not
+// selectable on HIP (bf16/exl3 fallback), mirroring the nn/moe.cpp seam.
 #include "kernels/moe/nvfp4_decode.h"
+#endif
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
 #include "models/common/weight_layout.h"
@@ -16,7 +20,18 @@
 #include "nn/moe.h"
 #include "seppia/vram.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaGetDevice hipGetDevice
+#define cudaGetLastError hipGetLastError
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemGetInfo hipMemGetInfo
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaSuccess hipSuccess
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -503,9 +518,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const kernels::moe::Shape mshape = nn::moe_shape(model_);
         kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
             nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
+#ifndef SEPPIA_HIP_BACKEND
         mwb.scratch_bytes =
             std::max(mwb.scratch_bytes,
                      kernels::moe::nvfp4_bf16tc_scratch_bytes(k_max_step_rows, mshape));
+#endif
         const kernels::dense::WorkspaceBytes rwb = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
             mshape.experts);

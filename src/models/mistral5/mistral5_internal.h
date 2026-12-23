@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -28,6 +29,7 @@ namespace seppia::models::mistral5 {
 inline constexpr int k_prefill_chunk_tokens = 1024;
 inline constexpr int k_grouped_moe_min_tokens = 96;
 inline constexpr int k_max_verify_tokens = 2;
+inline constexpr int k_page_tokens = 16;
 inline constexpr std::size_t k_dsa_scores_budget_bytes = std::size_t{256} << 20;
 inline constexpr std::size_t k_gemm_workspace_bytes = std::size_t{32} << 20;
 
@@ -36,6 +38,7 @@ struct Dense {
     const __nv_bfloat16* bf16 = nullptr;
     int rows = 0;
     int cols = 0;
+    bool packed = false;
 };
 
 struct GdpWeights {
@@ -46,6 +49,7 @@ struct GdpWeights {
     Dense beta{};
     Dense gate{};
     Dense out{};
+    Dense in{};
     const float* q_conv = nullptr;
     const float* k_conv = nullptr;
     const float* v_conv = nullptr;
@@ -185,12 +189,6 @@ struct State {
     AttnCache mtp_cache{};
     std::size_t gdp_bytes = 0;
 
-    hip::Arena checkpoint_arena;
-    void* ckpt_gdp = nullptr;
-    float* ckpt_logits = nullptr;
-    float* ckpt_hidden = nullptr;
-    int ckpt_mtp_pos = 0;
-
     hip::Arena io_arena;
     int32_t* dev_tokens = nullptr;
     int32_t* dev_pos = nullptr;
@@ -220,7 +218,6 @@ struct State {
     Scratch decode{};
 
     int cur_pos = 0;
-    int ckpt_pos = 0;
     int mtp_pos = 0;
     bool hidden_valid = false;
 };
@@ -247,9 +244,14 @@ class Mistral5Runtime final : public ModelRuntime {
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "mistral5"; }
+    std::string_view default_model_id() const noexcept override { return model_id_; }
     int vocab_size() const noexcept override { return arch_.vocab; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return kv::Format::bf16; }
+    // The GDP recurrent state is not part of the paged KV cache and cannot be
+    // restored on prefix reuse, so every request must prefill from position 0.
+    bool supports_prefix_reuse() const noexcept override { return false; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
     bool has_vision() const noexcept override { return false; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override { return weights_->mtp.present; }
@@ -261,8 +263,16 @@ class Mistral5Runtime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
+    BatchSpec batch_spec() const noexcept override;
+    void init_batch_pool(const PoolConfig& cfg) override;
     void reset_state() override;
+    void reset_slot(int32_t slot_id) override;
+    void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                            std::span<const int32_t> history_tokens) override;
+    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                        const uint32_t* bitmask_host = nullptr,
+                                        int bitmask_stride_words = 0) override;
+    BatchResult step_batch(const BatchRequest& req) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -271,30 +281,12 @@ class Mistral5Runtime final : public ModelRuntime {
     const float* decode_logits(int32_t token, int position) override;
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
-    SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                               const Sampling& sampling, std::span<const int32_t> stop_ids,
-                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel,
-                               std::span<const int32_t> prompt_ids = {}) override;
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel,
-                              std::span<const int32_t> prompt_ids = {}) override;
-
-    std::size_t checkpoint_bytes() const noexcept override;
-    std::size_t full_rows_bytes(int tokens) const noexcept override;
-    void save_device_checkpoint() override;
-    void restore_device_checkpoint() override;
-    std::vector<int32_t> checkpoint_metadata() const override;
-    bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,
-                                     std::span<const int32_t> tokens) const override;
-    bool adopt_device_checkpoint(std::span<const int32_t> metadata,
-                                 std::span<const int32_t> tokens) override;
-    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override;
-    std::vector<DeviceSpan> park_write_spans(int tokens) override;
-    const float* checkpoint_logits_dev() const noexcept override { return state_->ckpt_logits; }
+                              CancelToken cancel, std::span<const int32_t> prompt_ids = {},
+                              const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
@@ -321,9 +313,16 @@ class Mistral5Runtime final : public ModelRuntime {
     void run_head(const Pass& p, int rows, float* logits) const;
     void emit_step(int tokens, bool snapshot) const;
     const float* run_decode(int tokens, bool allow_graph, bool snapshot);
+    SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                               const Sampling& sampling, std::span<const int32_t> stop_ids,
+                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                               CancelToken cancel, std::span<const int32_t> prompt_ids);
     void run_mtp(const Scratch& s, int h_row, const int32_t* token_dev, bool want_logits) const;
+    void feed_mtp_prompt(const Pass& p, int count) const;
     void swap_snapshots() noexcept;
 
+    SlotSampleResult sample_slot_row(const float* logits_dev, const SlotSampling& sampling,
+                                     const uint32_t* bitmask_host, int bitmask_stride_words);
     int32_t sample_host(const float* logits_dev, const nn::Sampler& sampler,
                         kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
                         const LogitModifier& modifier, TokenConstraint* constraint);
@@ -331,6 +330,7 @@ class Mistral5Runtime final : public ModelRuntime {
     RuntimeConfig cfg_{};
     ModelConfig model_{};
     Arch arch_{};
+    std::string model_id_;
     edit::Plan edit_plan_{};
     weights::Policy policy_{};
     hip::OwnedStream stream_;
@@ -339,6 +339,10 @@ class Mistral5Runtime final : public ModelRuntime {
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> verify_widths_;
     model::GraphCache<GraphKey, std::monostate, 16> graphs_;
+    LogitModifier slot_modifier_;
+    std::array<int32_t, 1> batch_tokens_{};
+    std::array<int32_t, 1> batch_accepted_{};
+    std::array<SlotError, 1> batch_errors_{};
     bool graphs_enabled_ = true;
 };
 

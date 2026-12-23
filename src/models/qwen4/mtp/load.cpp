@@ -14,7 +14,19 @@
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "seppia/types.h"
+
+#include <hip/hip_runtime.h>
+
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaStream_t hipStream_t
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>

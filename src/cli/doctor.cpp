@@ -13,7 +13,14 @@
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaMemGetInfo hipMemGetInfo
+#define cudaSuccess hipSuccess
+#else
 #include <cuda_runtime.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>

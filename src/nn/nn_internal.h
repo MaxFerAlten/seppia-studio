@@ -5,7 +5,14 @@
 #include "nn/norm.h"
 #include "seppia/gpu_facts.h"
 
-#ifndef SEPPIA_HIP_BACKEND
+#ifdef SEPPIA_HIP_BACKEND
+// HIP backend: same macro-seam pattern as models/common/graph.h. nn keeps
+// CUDA-named runtime types/calls; map them to their hip equivalents.
+#include <hip/hip_runtime.h>
+#define cudaStream_t hipStream_t
+#define cudaEvent_t hipEvent_t
+#define cudaMemsetAsync hipMemsetAsync
+#else
 #include <cuda_runtime_api.h>
 #endif
 

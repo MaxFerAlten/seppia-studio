@@ -99,6 +99,13 @@ f32_to_bf16_kernel(const float* __restrict__ src, __hip_bfloat16* __restrict__ d
 }
 
 __global__ void __launch_bounds__(k_block_threads)
+bf16_to_f32_kernel(const __hip_bfloat16* __restrict__ src, float* __restrict__ dst,
+                   std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
+    if (i < count) dst[i] = __bfloat162float(src[i]);
+}
+
+__global__ void __launch_bounds__(k_block_threads)
 add_bias_bf16_kernel(__hip_bfloat16* __restrict__ y, const __hip_bfloat16* __restrict__ bias,
                      int rows, int cols) {
     const int row = static_cast<int>(blockIdx.x);
@@ -153,6 +160,75 @@ swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
     if (i >= count) return;
     out[i] = from_f32<T>(silu_f32(to_f32(gate[i])) * to_f32(up[i]));
+}
+
+template <class T>
+__global__ void __launch_bounds__(k_block_threads)
+squared_relu_tanh_kernel(T* __restrict__ x, std::size_t count, float clamp) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
+    if (i >= count) return;
+    const float v = to_f32(x[i]);
+    if (v <= 0.0f) {
+        x[i] = from_f32<T>(0.0f);
+        return;
+    }
+    const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
+    const float r = t > 0.0f ? t : 0.0f;
+    x[i] = from_f32<T>(isnan(v) ? v : (r * r));
+}
+
+constexpr float k_q8_min_amax = 1e-30f;
+
+template <bool NeedsSum>
+__device__ __forceinline__ void quantize_f32_warp32(float xf, int32_t* dst_qs, float& dst_d,
+                                                    float* dst_s, int lane) {
+    const float amax = warp_reduce_max(fabsf(xf));
+    const bool nonzero = amax >= k_q8_min_amax;
+    const float d = nonzero ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_d = nonzero ? (127.0f / amax) : 0.0f;
+    const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
+    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
+    // ROCm: __shfl_xor_sync requires a 64-bit mask.
+    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFull, b0, 1);
+    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFull, b0, 2);
+    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFull, b1, 2);
+    if ((lane & 3) == 0) {
+        dst_qs[lane >> 2] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if constexpr (NeedsSum) {
+        const float qsum = warp_reduce_sum(static_cast<float>(q));
+        if (lane == 0) *dst_s = d * qsum;
+    } else {
+        (void)dst_s;
+    }
+    if (lane == 0) dst_d = d;
+}
+
+template <bool NeedsSum>
+__global__ void __launch_bounds__(128)
+squared_relu_tanh_to_q8_1_kernel(__hip_bfloat16* __restrict__ x, int total_blocks, float clamp,
+                                 int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int blk = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (blk >= total_blocks) return;
+
+    const std::size_t off = static_cast<std::size_t>(blk) * 32u + static_cast<std::size_t>(lane);
+    const float v = to_f32(x[off]);
+    float out_v = 0.0f;
+    if (!(v <= 0.0f)) {
+        const float t = clamp > 0.0f ? (clamp * tanhf(v / clamp)) : v;
+        const float r = t > 0.0f ? t : 0.0f;
+        out_v = isnan(v) ? v : (r * r);
+    }
+    // HIP: __float2bfloat16_rn absent; __float2bfloat16 is RN.
+    const __hip_bfloat16 bf = __float2bfloat16(out_v);
+    x[off] = bf;
+    const float qv = __bfloat162float(bf);
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_f32_warp32<NeedsSum>(qv, q8_qs + static_cast<std::size_t>(blk) * 8u, d, &s, lane);
+    if (lane == 0) q8_ds[blk] = make_float2(d, s);
 }
 
 unsigned blocks_for(std::size_t items, int per_block) {
@@ -268,6 +344,14 @@ void f32_to_bf16(const float* src, __hip_bfloat16* dst, std::size_t count, hipSt
     HIP_CHECK(hipGetLastError());
 }
 
+void bf16_to_f32(const __hip_bfloat16* src, float* dst, std::size_t count, hipStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr, "norm::bf16_to_f32: null pointer");
+    bf16_to_f32_kernel<<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(
+        src, dst, count);
+    HIP_CHECK(hipGetLastError());
+}
+
 void add_bias(__hip_bfloat16* y, const __hip_bfloat16* bias, int rows, int cols,
               hipStream_t stream) {
     SEPPIA_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
@@ -291,6 +375,40 @@ SEPPIA_DEFINE_ACT(gelu_tanh)
 SEPPIA_DEFINE_ACT(gelu_exact)
 SEPPIA_DEFINE_ACT(silu)
 #undef SEPPIA_DEFINE_ACT
+
+void squared_relu_tanh(__hip_bfloat16* x, std::size_t count, float clamp, hipStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(x != nullptr, "norm::squared_relu_tanh: null pointer");
+    squared_relu_tanh_kernel<__hip_bfloat16>
+        <<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(x, count, clamp);
+    HIP_CHECK(hipGetLastError());
+}
+
+void squared_relu_tanh(float* x, std::size_t count, float clamp, hipStream_t stream) {
+    if (count == 0) return;
+    SEPPIA_CHECK(x != nullptr, "norm::squared_relu_tanh: null pointer");
+    squared_relu_tanh_kernel<float>
+        <<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(x, count, clamp);
+    HIP_CHECK(hipGetLastError());
+}
+
+void squared_relu_tanh_to_q8_1(__hip_bfloat16* x, int rows, int cols, float clamp, int32_t* q8_qs,
+                               float* q8_ds, bool needs_sum, hipStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(x != nullptr && q8_qs != nullptr && q8_ds != nullptr && (cols & 31) == 0,
+                 "norm::squared_relu_tanh_to_q8_1: invalid arguments");
+    const int total_blocks = rows * (cols >> 5);
+    const unsigned grid = static_cast<unsigned>((total_blocks + 3) / 4);
+    auto* const ds2 = reinterpret_cast<float2*>(q8_ds);
+    if (needs_sum) {
+        squared_relu_tanh_to_q8_1_kernel<true><<<grid, 128, 0, stream>>>(x, total_blocks, clamp,
+                                                                         q8_qs, ds2);
+    } else {
+        squared_relu_tanh_to_q8_1_kernel<false><<<grid, 128, 0, stream>>>(x, total_blocks, clamp,
+                                                                          q8_qs, ds2);
+    }
+    HIP_CHECK(hipGetLastError());
+}
 
 void swiglu(const __hip_bfloat16* x, __hip_bfloat16* out, int rows, int cols, hipStream_t stream) {
     launch_swiglu(x, out, rows, cols, stream);

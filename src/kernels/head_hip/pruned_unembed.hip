@@ -1306,7 +1306,8 @@ template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(256)
 seed_topk_exact_kernel(const __hip_bfloat16* __restrict__ x_bf16,
                        const uint8_t* __restrict__ w_data, const float* __restrict__ w_scales,
-                       int rows, int top_k, ScratchHeader* __restrict__ hdr) {
+                       int rows, int top_k, bool round_bf16_out,
+                       ScratchHeader* __restrict__ hdr) {
     __shared__ float cand_est[k_pass1_ctas];
     __shared__ int32_t cand_row[k_pass1_ctas];
     __shared__ int32_t sel_rows[k_seed_topk_pool];
@@ -1389,7 +1390,7 @@ seed_topk_exact_kernel(const __hip_bfloat16* __restrict__ x_bf16,
         const int r = sel_rows[s];
         const float part = exact_dot_partial<Fmt, 16>(w_data, r, x_m, gl);
         const float raw_v = group_reduce_sum<16>(part) * exact_scale<Fmt>(w_scales, r);
-        if (gl == 0) seed_vals[s] = normalize_zero(round_bf16(raw_v));
+        if (gl == 0) seed_vals[s] = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
     }
     __syncthreads();
 
@@ -1415,7 +1416,8 @@ seed_topk_exact_kernel(const __hip_bfloat16* __restrict__ x_bf16,
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(256)
 verify_finalize_topk_kernel(const __hip_bfloat16* __restrict__ x_bf16, int m_count, int top_k,
-                            const uint8_t* __restrict__ w_data, const float* __restrict__ w_scales,
+                            bool round_bf16_out, const uint8_t* __restrict__ w_data,
+                            const float* __restrict__ w_scales,
                             int rows, ScratchHeader* __restrict__ hdr,
                             const int32_t* __restrict__ surv4_rows,
                             const uint8_t* __restrict__ surv4_masks,
@@ -1466,7 +1468,7 @@ verify_finalize_topk_kernel(const __hip_bfloat16* __restrict__ x_bf16, int m_cou
                 const __hip_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * k_hidden;
                 const float part = exact_dot_partial<Fmt, 16>(w_data, r, x_m, gl);
                 const float raw_v = group_reduce_sum<16>(part) * sc;
-                v = normalize_zero(round_bf16(raw_v));
+                v = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
             }
             if (gl == 0) {
                 wave_vals[g16] = v;
@@ -1591,7 +1593,7 @@ void launch_refine3(int m, const Index& idx, const ScratchView& sv, Stream strea
 template <weights::DenseFormat Fmt, bool IsTopK>
 void launch_pipeline(const __hip_bfloat16* x_bf16, int m, int top_k, const weights::Dense& w,
                      const Index& idx, int32_t* ids_out, float* vals_out, const ScratchView& sv,
-                     Stream stream, Stats* stats_dev) {
+                     Stream stream, Stats* stats_dev, bool round_bf16_out) {
 #if defined(SEPPIA_HIP_ENABLE_TC)
     const int rows = idx.rows;
     const auto* w_data = static_cast<const uint8_t*>(w.data);
@@ -1602,7 +1604,7 @@ void launch_pipeline(const __hip_bfloat16* x_bf16, int m, int top_k, const weigh
     auto launch_seed = [&](unsigned blocks) {
         if constexpr (IsTopK) {
             seed_topk_exact_kernel<Fmt><<<blocks, 256, 0, stream>>>(
-                x_bf16, w_data, w_scales, rows, top_k, sv.hdr);
+                x_bf16, w_data, w_scales, rows, top_k, round_bf16_out, sv.hdr);
         } else {
             seed_exact_kernel<Fmt><<<blocks, 256, 0, stream>>>(x_bf16, w_data, w_scales, rows,
                                                                sv.hdr);
@@ -1651,8 +1653,8 @@ void launch_pipeline(const __hip_bfloat16* x_bf16, int m, int top_k, const weigh
 
     if constexpr (IsTopK) {
         verify_finalize_topk_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
-            x_bf16, m, top_k, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks,
-            sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev);
+            x_bf16, m, top_k, round_bf16_out, w_data, w_scales, rows, sv.hdr, sv.surv4_rows,
+            sv.surv4_masks, sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev);
     } else {
         (void)top_k;
         (void)vals_out;
@@ -1676,6 +1678,7 @@ void launch_pipeline(const __hip_bfloat16* x_bf16, int m, int top_k, const weigh
     (void)sv;
     (void)stream;
     (void)stats_dev;
+    (void)round_bf16_out;
     SEPPIA_CHECK(false,
                  "head::pruned: b1 candidate pipeline requires tensor cores (AMD port is phase 3)");
 #endif
@@ -1757,9 +1760,18 @@ void build(const weights::Dense& w, const Index& idx, Stream stream) {
 }
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
-            const Workspace& ws, Stream stream, Stats* stats_dev) {
+            const Workspace& ws, Stream stream, Stats* stats_dev, float softcap,
+            float* max_prob_out) {
     SEPPIA_CHECK(x_bf16 && out && ws.scratch, "head::pruned::argmax: null argument");
     SEPPIA_CHECK(m >= 1 && m <= k_max_rows, "head::pruned::argmax: m must be in 1..8");
+    // max_prob_out is a CUDA-only side output (per-row max probability via the
+    // LSE path); the ported kernel cannot emit it. Fail loud instead of
+    // silently dropping it. softcap is accepted for signature parity: the
+    // ported kernel applies a monotonic tanh cap internally, which preserves
+    // the argmax winner, so any caller-requested softcap yields the same index.
+    SEPPIA_CHECK(max_prob_out == nullptr,
+                 "head::pruned::argmax: max_prob_out is not ported to the HIP backend");
+    (void)softcap;
     validate_weights(w);
     validate_index(idx, w.rows);
     SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows),
@@ -1770,13 +1782,14 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
 
     dispatch_format(w.format, [&](auto fmt_tag) {
         launch_pipeline<decltype(fmt_tag)::value, false>(x, m, 1, w, idx, out, nullptr, sv, stream,
-                                                         stats_dev);
+                                                         stats_dev, true);
     });
 }
 
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
-          int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream, Stats* stats_dev) {
+          int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
+          Stats* stats_dev, bool round_bf16_out) {
     SEPPIA_CHECK(x_bf16 && ids_out && vals_out && ws.scratch, "head::pruned::topk: null argument");
     SEPPIA_CHECK(m >= 1 && m <= k_max_rows, "head::pruned::topk: m must be in 1..8");
     SEPPIA_CHECK(top_k >= 1 && top_k <= k_max_top_k && top_k <= w.rows,
@@ -1791,7 +1804,7 @@ void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const I
 
     dispatch_format(w.format, [&](auto fmt_tag) {
         launch_pipeline<decltype(fmt_tag)::value, true>(x, m, top_k, w, idx, ids_out, vals_out, sv,
-                                                        stream, stats_dev);
+                                                        stream, stats_dev, round_bf16_out);
     });
 }
 

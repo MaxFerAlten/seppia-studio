@@ -715,7 +715,10 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, hipStream_t stream,
-        const Shape& shape) {
+        const Shape& shape, const float2* delta_gu, const Workspace* ws) {
+    (void)ws;
+    SEPPIA_CHECK(delta_gu == nullptr,
+                 "moe::up: delta_gu (LoRA delta) is not ported to the HIP backend");
     validate_up_args(x_bf16, m, idx, expert, out_bf16, shape);
     if (shape.has_fast_tile()) {
         dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
@@ -732,7 +735,10 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,
-                     ExpertFormat format, uint16_t* out_bf16, hipStream_t stream) {
+                     ExpertFormat format, uint16_t* out_bf16, hipStream_t stream,
+                     ExpertLayout layout) {
+    SEPPIA_CHECK(layout != ExpertLayout::s8tc_16x256,
+                 "moe::dequant_experts: s8tc_16x256 layout is not ported to the HIP backend");
     SEPPIA_CHECK(n >= 0 && rows > 0 && cols > 0, "moe::dequant_experts: invalid dimensions");
     if (n == 0) return;
     SEPPIA_CHECK(codes != nullptr && experts != nullptr && out_bf16 != nullptr,

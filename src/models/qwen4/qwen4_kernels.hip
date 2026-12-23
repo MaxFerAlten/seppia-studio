@@ -1,10 +1,12 @@
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 
 #include "core/hip/check.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common_hip/convert.cuh"
 #include "kernels/common_hip/fp8x.cuh"
+// MTP draft-token sampling helpers (detail::random_bits / warp_sample_sparse_topk).
+#include "kernels/head_hip/head_device.cuh"
 
 #include "seppia/bf16.h"
 
@@ -1054,92 +1056,6 @@ select_row_bf16_kernel(const __nv_bfloat16* __restrict__ src, int row_idx, int c
     dst[idx] = src[static_cast<std::size_t>(row_idx) * cols + idx];
 }
 
-struct alignas(16) Half8 {
-    __half2 p0;
-    __half2 p1;
-    __half2 p2;
-    __half2 p3;
-};
-static_assert(sizeof(Half8) == 16 && alignof(Half8) == 16);
-
-template <class SrcT>
-__device__ __forceinline__ float rollback_to_f32(SrcT v) {
-    if constexpr (std::is_same_v<SrcT, __half>) return __half2float(v);
-    else return v;
-}
-
-template <class SrcT>
-__device__ __forceinline__ void rollback_copy_tile(const void* snap_base, std::size_t snap_off,
-                                                   float* dst, std::size_t rem, int tid) {
-    const auto* const src = reinterpret_cast<const SrcT*>(snap_base) + snap_off;
-    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
-    constexpr int k_iters = k_rollback_cta_elems / (k_threads * 8);
-    if (aligned) {
-#pragma unroll
-        for (int k = 0; k < k_iters; ++k) {
-            const std::size_t idx =
-                static_cast<std::size_t>(k) * (k_threads * 8) + static_cast<std::size_t>(tid) * 8;
-            if (idx + 8 <= rem) {
-                if constexpr (std::is_same_v<SrcT, __half>) {
-                    const Half8 hv = *reinterpret_cast<const Half8*>(src + idx);
-                    const float2 f0 = __half22float2(hv.p0);
-                    const float2 f1 = __half22float2(hv.p1);
-                    const float2 f2 = __half22float2(hv.p2);
-                    const float2 f3 = __half22float2(hv.p3);
-                    *reinterpret_cast<float4*>(dst + idx) = make_float4(f0.x, f0.y, f1.x, f1.y);
-                    *reinterpret_cast<float4*>(dst + idx + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
-                } else {
-                    const float4 v0 = *reinterpret_cast<const float4*>(src + idx);
-                    const float4 v1 = *reinterpret_cast<const float4*>(src + idx + 4);
-                    *reinterpret_cast<float4*>(dst + idx) = v0;
-                    *reinterpret_cast<float4*>(dst + idx + 4) = v1;
-                }
-            } else {
-                for (std::size_t j = 0; j < 8 && idx + j < rem; ++j) dst[idx + j] = rollback_to_f32(src[idx + j]);
-            }
-        }
-    } else {
-        for (std::size_t idx = tid; idx < k_rollback_cta_elems && idx < rem; idx += k_threads) {
-            dst[idx] = rollback_to_f32(src[idx]);
-        }
-    }
-}
-
-__global__ void __launch_bounds__(k_threads)
-rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, int num_regions,
-                                  int accepted_idx) {
-    // HIP: __shared__ variables cannot carry initializers, and RollbackRegion
-    // has NSDMI defaults; bind a reference over raw shared storage instead.
-    // tid 0 fully assigns the struct before the barrier, so no field is ever
-    // read uninitialized.
-    __shared__ std::uint64_t sm_raw[(sizeof(RollbackRegion) + sizeof(std::uint64_t) - 1) /
-                                    sizeof(std::uint64_t)];
-    RollbackRegion& sm_reg = *reinterpret_cast<RollbackRegion*>(sm_raw);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
-        int lo = 0;
-        int hi = num_regions - 1;
-        while (lo < hi) {
-            const int mid = (lo + hi) >> 1;
-            if (bx < regions[mid].cta_end) hi = mid;
-            else lo = mid + 1;
-        }
-        sm_reg = regions[lo];
-    }
-    __syncthreads();
-
-    const std::size_t base =
-        (static_cast<std::size_t>(blockIdx.x) - sm_reg.cta_begin) * k_rollback_cta_elems;
-    if (base >= sm_reg.elems) return;
-    const std::size_t rem = sm_reg.elems - base;
-    const std::size_t snap_off = static_cast<std::size_t>(accepted_idx) * sm_reg.elems + base;
-    float* const dst = sm_reg.dst + base;
-    if (sm_reg.is_f16) rollback_copy_tile<__half>(sm_reg.snap_base, snap_off, dst, rem, tid);
-    else rollback_copy_tile<float>(sm_reg.snap_base, snap_off, dst, rem, tid);
-}
-
 __device__ __forceinline__ float softplus_f32(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
@@ -1477,8 +1393,12 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                      const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
                      int hc_count, float eps, Stream stream,
-                     int32_t* q8_qs, float* q8_ds) {
+                     int32_t* q8_qs, float* q8_ds, const float* cvec_dir) {
     if (tokens <= 0) return false;
+    // cvec_dir (HC steering vector) is CUDA-only on this backend; the ported
+    // kernels do not apply it. Fail loud instead of silently dropping it.
+    SEPPIA_CHECK(cvec_dir == nullptr,
+                 "qwen4::hc_post_combine: cvec_dir steering is not ported to the HIP backend");
     const bool has_shared = (shared_out != nullptr);
     const bool block_is_f32 = (block_f32 != nullptr);
     const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
@@ -1524,8 +1444,13 @@ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f
                                const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                                const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
                                int hidden, int hc_count, float eps, Stream stream,
-                               int32_t* q8_qs, float* q8_ds) {
+                               int32_t* q8_qs, float* q8_ds, const float* cvec_dir) {
     if (tokens <= 0) return false;
+    // cvec_dir (HC steering vector) is CUDA-only on this backend; the ported
+    // kernels do not apply it. Fail loud instead of silently dropping it.
+    SEPPIA_CHECK(cvec_dir == nullptr,
+                 "qwen4::hc_post_combine_moe_slots: cvec_dir steering is not ported to the HIP "
+                 "backend");
     const bool has_shared = (shared_out != nullptr);
     const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
     SEPPIA_CHECK(moe_slots_f32 != nullptr && slot_idx != nullptr && top_k > 0 && experts > 0,
@@ -1752,15 +1677,6 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
     HIP_CHECK(hipGetLastError());
 }
 
-void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, Stream stream) {
-    if (num_regions <= 0 || total_ctas <= 0) return;
-    SEPPIA_CHECK(dev_regions != nullptr, "qwen4::rollback_recurrent_batched: null dev_regions");
-    rollback_recurrent_batched_kernel<<<static_cast<unsigned>(total_ctas), k_threads, 0, stream>>>(
-        dev_regions, num_regions, accepted_idx);
-    HIP_CHECK(hipGetLastError());
-}
-
 __global__ void __launch_bounds__(k_threads)
 imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
                         const int32_t* __restrict__ mrope_thw, int q_heads, int total_heads,
@@ -1894,8 +1810,15 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       Stream stream) {
+                       Stream stream, const int8_t* tree_depth_dev,
+                       const QsaDirectKvStore* kv_store) {
     if (tokens <= 0) return;
+    // tree_depth_dev (tree-speculative masking) and kv_store (direct paged-KV
+    // store) are CUDA-only on this backend; the ported kernel does not apply
+    // them. Fail loud instead of silently dropping them.
+    SEPPIA_CHECK(tree_depth_dev == nullptr && kv_store == nullptr,
+                 "qwen4::qsa_qkv_prep_bf16: tree_depth_dev / QSA direct-KV store are not "
+                 "ported to the HIP backend");
     SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr,
                  "qwen4::qsa_qkv_prep_bf16: null pointer");
     SEPPIA_CHECK(head_dim > 0 && head_dim <= k_threads && rotary_dim >= 0 &&
@@ -1922,8 +1845,13 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       Stream stream) {
+                       Stream stream, const int8_t* tree_depth_dev) {
     if (tokens <= 0) return;
+    // tree_depth_dev (tree-speculative masking) is CUDA-only on this backend;
+    // the ported kernel does not apply it. Fail loud instead of silently
+    // dropping it (same seam as qsa_qkv_prep_bf16 above).
+    SEPPIA_CHECK(tree_depth_dev == nullptr,
+                 "qwen4::qsa_idx_prep_bf16: tree_depth_dev is not ported to the HIP backend");
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int k_slots = copy_k ? idx_kv_heads : 0;
     const int total_slots = q_slots + k_slots;
@@ -1974,6 +1902,157 @@ void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst,
                              Stream stream) {
     launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
                        "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
+}
+
+// --- MTP slot kernels (HIP port of models/qwen4/kernels/slots.cu) ----------
+
+__global__ void __launch_bounds__(k_threads)
+mtp_gather_slot_hc_vec8_kernel(const __nv_bfloat16* __restrict__ pool,
+                               const int32_t* __restrict__ slot_ids, int exec_slots, int hc_dim8,
+                               __nv_bfloat16* __restrict__ out) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= exec_slots) return;
+    const int idx8 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (idx8 >= hc_dim8) return;
+    const int32_t sid = slot_ids[b];
+    auto* dst = reinterpret_cast<uint4*>(out) + static_cast<std::size_t>(b) * hc_dim8 + idx8;
+    if (sid < 0) {
+        *dst = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        const auto* src =
+            reinterpret_cast<const uint4*>(pool) + static_cast<std::size_t>(sid) * hc_dim8 + idx8;
+        *dst = *src;
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+mtp_gather_slot_hc_scalar_kernel(const __nv_bfloat16* __restrict__ pool,
+                                 const int32_t* __restrict__ slot_ids, int exec_slots, int hc_dim,
+                                 __nv_bfloat16* __restrict__ out) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= exec_slots) return;
+    const int col = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (col >= hc_dim) return;
+    const int32_t sid = slot_ids[b];
+    __nv_bfloat16* dst = out + static_cast<std::size_t>(b) * hc_dim + col;
+    // HIP: __float2bfloat16_rn is absent; __float2bfloat16 is RN (see the
+    // intrinsic-mapping note at the top of this file).
+    *dst = (sid < 0) ? __float2bfloat16(0.0f)
+                     : pool[static_cast<std::size_t>(sid) * hc_dim + col];
+}
+
+void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, int exec_slots,
+                        int hc_dim, __nv_bfloat16* out, Stream stream) {
+    if (exec_slots <= 0 || hc_dim <= 0) return;
+    SEPPIA_CHECK(pool != nullptr && slot_ids_dev != nullptr && out != nullptr,
+                 "qwen4::mtp_gather_slot_hc: null pointer");
+    if ((hc_dim & 7) == 0 && ((reinterpret_cast<std::uintptr_t>(pool) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u)) {
+        const int hc_dim8 = hc_dim >> 3;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(hc_dim8, k_threads)),
+                        static_cast<unsigned>(exec_slots));
+        mtp_gather_slot_hc_vec8_kernel<<<grid, k_threads, 0, stream>>>(pool, slot_ids_dev,
+                                                                       exec_slots, hc_dim8, out);
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(hc_dim, k_threads)),
+                        static_cast<unsigned>(exec_slots));
+        mtp_gather_slot_hc_scalar_kernel<<<grid, k_threads, 0, stream>>>(pool, slot_ids_dev,
+                                                                         exec_slots, hc_dim, out);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+mtp_gather_step_tokens_kernel(const int32_t* __restrict__ draft_tokens_mat, int exec_slots,
+                              int stride, int src_step, int32_t* __restrict__ out_step_toks) {
+    const int b = static_cast<int>(threadIdx.x);
+    if (b < exec_slots) {
+        out_step_toks[b] = draft_tokens_mat[b * stride + src_step];
+    }
+}
+
+void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
+                            int src_step, int32_t* out_step_toks, Stream stream) {
+    if (exec_slots <= 0) return;
+    SEPPIA_CHECK(draft_tokens_mat != nullptr && out_step_toks != nullptr && exec_slots <= 32 &&
+                     src_step >= 0 && src_step < stride,
+                 "qwen4::mtp_gather_step_tokens: invalid arguments");
+    mtp_gather_step_tokens_kernel<<<1, 32, 0, stream>>>(draft_tokens_mat, exec_slots, stride,
+                                                        src_step, out_step_toks);
+    HIP_CHECK(hipGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+mtp_scatter_draft_step_tokens_kernel(const int32_t* __restrict__ step_toks, int exec_slots,
+                                     int stride, int dst_step,
+                                     int32_t* __restrict__ draft_tokens_mat) {
+    const int b = static_cast<int>(threadIdx.x);
+    if (b < exec_slots) {
+        draft_tokens_mat[b * stride + dst_step] = step_toks[b];
+    }
+}
+
+void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
+                                   int dst_step, int32_t* draft_tokens_mat, Stream stream) {
+    if (exec_slots <= 0) return;
+    SEPPIA_CHECK(step_toks != nullptr && draft_tokens_mat != nullptr && exec_slots <= 32 &&
+                     dst_step >= 0 && dst_step < stride,
+                 "qwen4::mtp_scatter_draft_step_tokens: invalid arguments");
+    mtp_scatter_draft_step_tokens_kernel<<<1, 32, 0, stream>>>(step_toks, exec_slots, stride,
+                                                               dst_step, draft_tokens_mat);
+    HIP_CHECK(hipGetLastError());
+}
+
+__global__ void __launch_bounds__(32)
+mtp_sample_batch_step_tokens_kernel(const int32_t* __restrict__ cand_ids,
+                                    const float* __restrict__ cand_logits, int k_elems,
+                                    const float* __restrict__ temp_dev,
+                                    const int32_t* __restrict__ top_k_dev,
+                                    const float* __restrict__ top_p_dev,
+                                    const uint64_t* __restrict__ seed_dev, int step_idx, int stride,
+                                    int32_t* __restrict__ draft_tokens_mat) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const float temp = temp_dev[b];
+    const int32_t* const row_ids = cand_ids + static_cast<std::size_t>(b) * k_elems;
+    const float* const row_logits = cand_logits + static_cast<std::size_t>(b) * k_elems;
+    if (!(temp > 0.0f)) {
+        if (lane == 0) draft_tokens_mat[b * stride + step_idx] = (k_elems > 0) ? row_ids[0] : 0;
+        return;
+    }
+    // HIP: CUDART_INF_F -> HIP_INF_F (hip/hip_math_constants.h, pulled in by
+    // head_device.cuh above).
+    const float val = (lane < k_elems) ? row_logits[lane] : -HIP_INF_F;
+    const int32_t cid = (lane < k_elems) ? row_ids[lane] : INT_MAX;
+    float u = 0.0f;
+    if (lane == 0) {
+        const unsigned long long seed = static_cast<unsigned long long>(seed_dev[b]);
+        u = static_cast<float>(kernels::head::detail::random_bits(
+                seed, static_cast<unsigned long long>(step_idx), 0x53504152u, 0u)) *
+            (1.0f / 16777216.0f);
+    }
+    // HIP: the warp mask must be 64-bit (head_device.cuh idiom).
+    u = __shfl_sync(0xFFFFFFFFull, u, 0);
+    float top_p0 = 0.0f;
+    const int32_t chosen = kernels::head::detail::warp_sample_sparse_topk(
+        val, cid, k_elems, temp, top_k_dev[b], top_p_dev[b], u, lane, nullptr, nullptr, &top_p0);
+    if (lane == 0) draft_tokens_mat[b * stride + step_idx] = chosen;
+}
+
+void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
+                                  int k_elems, const float* temp_dev, const int32_t* top_k_dev,
+                                  const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
+                                  int stride, int32_t* draft_tokens_mat, Stream stream) {
+    if (exec_slots <= 0) return;
+    SEPPIA_CHECK(cand_ids != nullptr && cand_logits != nullptr && temp_dev != nullptr &&
+                     top_k_dev != nullptr && top_p_dev != nullptr && seed_dev != nullptr &&
+                     draft_tokens_mat != nullptr && k_elems >= 1 && k_elems <= 32 &&
+                     step_idx >= 0 && step_idx < stride,
+                 "qwen4::mtp_sample_batch_step_tokens: invalid arguments");
+    mtp_sample_batch_step_tokens_kernel<<<static_cast<unsigned>(exec_slots), 32, 0, stream>>>(
+        cand_ids, cand_logits, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, stride,
+        draft_tokens_mat);
+    HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4

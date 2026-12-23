@@ -2,7 +2,11 @@
 
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
 #include "seppia/engine.h"
 
 #include <array>

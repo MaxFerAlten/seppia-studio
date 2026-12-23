@@ -1950,6 +1950,11 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
     impl->added.assign(vocab_size, false);
     impl->bos_id = read_gguf_token_id(file, "tokenizer.ggml.bos_token_id", vocab_size);
     impl->eos_id = read_gguf_token_id(file, "tokenizer.ggml.eos_token_id", vocab_size);
+    // Tekken tokenizers reserve the first `tekken_special_count` ids as special
+    // tokens and use rank-based BPE (no merge list). Record the count so the
+    // classification loop below can mark those ids as added/special even when the
+    // GGUF carries no tokenizer.ggml.token_type array.
+    std::int32_t tekken_special_count = 0;
     if (const auto pre = file.kv_string("tokenizer.ggml.pre")) {
         impl->pre_tokenizer = std::string(*pre);
         if (pre->starts_with("qwen")) {
@@ -1958,6 +1963,12 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
             impl->split_rule = SplitRule::cjk_numeric_v1;
         } else if (*pre == "tekken" || pre->starts_with("tekken-")) {
             impl->split_rule = SplitRule::tekken_v15;
+            impl->rank_bpe = true;
+            if (const auto u = file.kv_u64("tokenizer.ggml.tekken_special_count")) {
+                if (*u > 0 && *u <= static_cast<std::uint64_t>(vocab_size)) {
+                    tekken_special_count = static_cast<std::int32_t>(*u);
+                }
+            }
         }
     }
 
@@ -1980,8 +1991,10 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
             is_added_token = true;
             is_special_token = false;
         } else if (token_types.empty()) {
+            const bool tekken_special = tekken_special_count > 0 &&
+                                        static_cast<std::size_t>(i) < static_cast<std::size_t>(tekken_special_count);
             const bool looks_special = symbol.size() >= 5u && symbol.starts_with("<|") && symbol.ends_with("|>");
-            if (looks_special || !try_byte_level_to_bytes(symbol, byte_decoder, decoded_bytes)) {
+            if (tekken_special || looks_special || !try_byte_level_to_bytes(symbol, byte_decoder, decoded_bytes)) {
                 is_added_token = true;
                 is_special_token = true;
             }

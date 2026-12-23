@@ -16,7 +16,16 @@
 #endif
 #include "nn/nn_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP backend: map the CUDA runtime copy/memset calls used below to hip.
+#include <hip/hip_runtime.h>
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>

@@ -354,6 +354,8 @@ WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
 
 void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(args.hidden == k_h, "dense::gates: requires hidden == 2304");
+    SEPPIA_CHECK(args.weight_format == weights::DenseFormat::bf16,
+                 "dense::gates: quantized gate weights are not ported to the HIP backend");
     SEPPIA_CHECK(args.num_gates >= 1 && args.num_gates <= k_max_gates &&
                      args.m >= 1 && args.m <= k_max_decode_m,
                  "dense::gates: num_gates in 1..3, m in 1..8");

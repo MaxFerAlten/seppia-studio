@@ -10,7 +10,11 @@
 #include "models/qwen4/internal.h"
 #include "seppia/draft.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "seppia/bf16.h"
+#else
 #include <cuda_bf16.h>
+#endif
 
 #include <algorithm>
 #include <array>

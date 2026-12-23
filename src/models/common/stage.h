@@ -1,7 +1,11 @@
 #pragma once
 
 #include "core/heap.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/uploader.h"
+#else
 #include "core/uploader.h"
+#endif
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/math.h"

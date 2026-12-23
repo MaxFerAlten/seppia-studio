@@ -7,9 +7,11 @@
 #include "kernels/blas_hip/blas.h"
 
 #include "core/check.h"
+#include "core/hip/stream.h"
 #include "core/perf.h"
 
 #include <hip/hip_runtime.h>
+#include <hipblaslt/hipblaslt-ext.hpp>
 #include <hipblaslt/hipblaslt.h>
 
 #include <cstdint>
@@ -22,6 +24,11 @@ namespace seppia::kernels::blas {
 namespace {
 
 inline constexpr std::size_t k_max_cached_algos = 1024;
+inline constexpr int k_tune_candidates = 16;
+inline constexpr int k_tune_reps = 2;
+inline constexpr float k_tune_keep_rank_ratio = 1.15f;
+inline constexpr int k_tune_min_m = 65;
+inline constexpr double k_tune_min_flops = 1e9;
 inline constexpr int k_pinned_min_k = 1024;
 
 void check(hipblasStatus_t status, const char* what) {
@@ -182,7 +189,19 @@ void build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy)
     check(hipblasLtMatrixLayoutCreate(&d.y, g.cd_type, g.n, g.m, ldy), "MatrixLayoutY");
 }
 
-CachedAlgo select_algo(Descs& d, std::size_t ws_bytes, bool want_pinned) {
+struct TuneArgs {
+    const Gemm* g = nullptr;
+    Stream stream = nullptr;
+    int* bucket_index = nullptr;
+};
+
+int m_bucket(int m) noexcept {
+    int b = 16;
+    while (b < m) b <<= 1;
+    return b;
+}
+
+CachedAlgo select_algo(Descs& d, std::size_t ws_bytes, bool want_pinned, const TuneArgs& tune) {
     CachedAlgo entry{};
     if (want_pinned) {
         // TODO(verify): pinned-algo selection has no hipBLASLt equivalent. Verified against
@@ -205,16 +224,63 @@ CachedAlgo select_algo(Descs& d, std::size_t ws_bytes, bool want_pinned) {
     // (only SEARCH_MODE and MAX_WORKSPACE_BYTES), so split-k reduction behaviour is
     // left to the hipBLASLt heuristic.
 
-    hipblasLtMatmulHeuristicResult_t picks[1]{};
+    hipblasLtMatmulHeuristicResult_t picks[k_tune_candidates]{};
     int found = 0;
-    const hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(handle(), d.op, d.w, d.x, d.y, d.y,
-                                                              d.pref, 1, picks, &found);
+    const hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(handle(), d.op, d.w, d.x, d.y, d.y, d.pref,
+                                                              k_tune_candidates, picks, &found);
     entry.found = (st == HIPBLAS_STATUS_SUCCESS && found > 0);
-    if (entry.found) {
-        // TODO(verify): the CUDA original scans up to 16 heuristic candidates for a specific
-        // fp8 tile/stages pair via cublasLtMatmulAlgoConfigGetAttribute; hipBLASLt exposes
-        // no algo-config query, so the top heuristic pick is used unconditionally.
-        entry.algo = picks[0].algo;
+    if (!entry.found) return entry;
+    entry.algo = picks[0].algo;
+    if (found == 1 || tune.g == nullptr || tune.g->m < k_tune_min_m) return entry;
+    if (2.0 * tune.g->m * tune.g->n * tune.g->k < k_tune_min_flops) return entry;
+    if (tune.bucket_index != nullptr && *tune.bucket_index >= 0) {
+        for (int i = 0; i < found; ++i) {
+            if (hipblaslt_ext::getIndexFromAlgo(picks[i].algo) == *tune.bucket_index) {
+                entry.algo = picks[i].algo;
+                return entry;
+            }
+        }
+    }
+
+    const Gemm& g = *tune.g;
+    const auto hs = reinterpret_cast<hipStream_t>(tune.stream);
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    HIP_CHECK(hipStreamIsCapturing(hs, &capture));
+    if (capture != hipStreamCaptureStatusNone) return entry;
+    const bool is_i32 = (g.compute == HIPBLAS_COMPUTE_32I);
+    const float alpha_f = 1.0f;
+    const float beta_f = 0.0f;
+    const int32_t alpha_i = 1;
+    const int32_t beta_i = 0;
+    const void* alpha_ptr = is_i32 ? static_cast<const void*>(&alpha_i) : &alpha_f;
+    const void* beta_ptr = is_i32 ? static_cast<const void*>(&beta_i) : &beta_f;
+    auto launch = [&](const hipblasLtMatmulAlgo_t& algo) {
+        return hipblasLtMatmul(handle(), d.op, alpha_ptr, g.w, d.w, g.x, d.x, beta_ptr, g.y, d.y, g.y, d.y, &algo,
+                               g.workspace, ws_bytes, hs);
+    };
+    hip::Event t0 = hip::Event::create(hipEventDefault);
+    hip::Event t1 = hip::Event::create(hipEventDefault);
+    float best_ms = 0.0f;
+    float times[k_tune_candidates]{};
+    bool ok[k_tune_candidates]{};
+    for (int i = 0; i < found; ++i) {
+        if (launch(picks[i].algo) != HIPBLAS_STATUS_SUCCESS) continue;
+        t0.record(hs);
+        bool all = true;
+        for (int r = 0; r < k_tune_reps && all; ++r) all = launch(picks[i].algo) == HIPBLAS_STATUS_SUCCESS;
+        t1.record(hs);
+        hip::sync_setup(t1);
+        if (!all) continue;
+        HIP_CHECK(hipEventElapsedTime(&times[i], t0.get(), t1.get()));
+        ok[i] = true;
+        if (best_ms == 0.0f || times[i] < best_ms) best_ms = times[i];
+    }
+    for (int i = 0; i < found; ++i) {
+        if (ok[i] && times[i] <= best_ms * k_tune_keep_rank_ratio) {
+            entry.algo = picks[i].algo;
+            if (tune.bucket_index != nullptr) *tune.bucket_index = hipblaslt_ext::getIndexFromAlgo(picks[i].algo);
+            break;
+        }
     }
     return entry;
 }
@@ -249,11 +315,15 @@ bool run_gemm(const Gemm& g, Stream stream) {
                       want_pinned};
 
     thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
+    thread_local std::unordered_map<AlgoKey, int, AlgoKeyHash> bucket_choice;
     auto it = algo_cache.find(key);
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(built, ws_bytes, want_pinned);
+        AlgoKey bucket_key = key;
+        bucket_key.m = m_bucket(g.m);
+        int& bucket_index = bucket_choice.try_emplace(bucket_key, -1).first->second;
+        CachedAlgo entry = select_algo(built, ws_bytes, want_pinned, TuneArgs{&g, stream, &bucket_index});
         if (entry.found) {
             if (built.pref != nullptr) {
                 hipblasLtMatmulPreferenceDestroy(built.pref);
@@ -359,6 +429,39 @@ bool int8_gemm(const void* x_i8, int ldx, const void* w_i8, int ldw, int32_t* y_
                          .gemm_path = path,
                          .sms = sms},
                     stream);
+}
+
+void prewarm(int device_id, Stream stream) {
+    (void)device_id;
+    (void)stream;
+}
+
+bool supports_mxfp8_gemm(int device_id) noexcept {
+    (void)device_id;
+    return false;
+}
+
+bool mxfp8_gemm(const void* x_fp8, const void* x_scales_swz, int ldx, const void* w_fp8,
+                const void* w_scales_swz, int ldw, void* y_bf16, int ldy, int m, int n, int k,
+                void* workspace, std::size_t workspace_bytes, Stream stream) {
+    (void)x_fp8; (void)x_scales_swz; (void)ldx; (void)w_fp8; (void)w_scales_swz; (void)ldw;
+    (void)y_bf16; (void)ldy; (void)m; (void)n; (void)k; (void)workspace; (void)workspace_bytes;
+    (void)stream;
+    return false;
+}
+
+bool supports_nvfp4_gemm(int device_id) noexcept {
+    (void)device_id;
+    return false;
+}
+
+bool nvfp4_gemm(const void* x_fp4, const void* x_scales_swz, int ldx, const void* w_fp4,
+                const void* w_scales_swz, int ldw, void* y_bf16, int ldy, int m, int n, int k,
+                float alpha_scale, void* workspace, std::size_t workspace_bytes, Stream stream) {
+    (void)x_fp4; (void)x_scales_swz; (void)ldx; (void)w_fp4; (void)w_scales_swz; (void)ldw;
+    (void)y_bf16; (void)ldy; (void)m; (void)n; (void)k; (void)alpha_scale; (void)workspace;
+    (void)workspace_bytes; (void)stream;
+    return false;
 }
 
 }  // namespace seppia::kernels::blas

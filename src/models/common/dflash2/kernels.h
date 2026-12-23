@@ -2,9 +2,8 @@
 
 #include "kernels/head/topk_lm_head.h"
 #include "models/common/dflash2_config.h"
+#include "seppia/bf16.h"
 #include "seppia/gpu_facts.h"
-
-#include <cuda_bf16.h>
 
 #include <cstddef>
 #include <cstdint>

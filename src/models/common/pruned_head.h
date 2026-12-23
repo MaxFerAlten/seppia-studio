@@ -3,11 +3,17 @@
 #include "core/cuda_check.h"
 #include "core/memory.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/pruned_unembed.h"
+#else
 #include "kernels/head/pruned_unembed.h"
+#endif
 #include "seppia/gpu_facts.h"
 #include "seppia/vram.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>

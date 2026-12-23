@@ -198,11 +198,11 @@ __global__ void wide_write_kernel(float* wide, const float* u, const float* u_ad
 }
 
 __global__ void rms_norm_kernel(float* out, const float* x, const float* w, unsigned cols,
-                                unsigned out_row_offset, float eps) {
+                                unsigned out_row_offset, unsigned out_stride, float eps) {
     const unsigned t = blockIdx.x;
     __shared__ float red[32];
     const float* xt = x + static_cast<uint64_t>(t) * cols;
-    float* yt = out + static_cast<uint64_t>(out_row_offset + t) * cols;
+    float* yt = out + static_cast<uint64_t>(out_row_offset + t) * out_stride;
     float ss = 0.0f;
     for (unsigned d = threadIdx.x; d < cols; d += blockDim.x) ss += xt[d] * xt[d];
     const float inv = rsqrtf(block_sum(ss, red) / static_cast<float>(cols) + eps);
@@ -285,10 +285,43 @@ __global__ void conv_silu_kernel(float* out, float* hist, float* hist_snap, cons
 
 // One warp owns a 128-element state column (4 floats per lane); the three Householder updates
 // stay sequential in float to keep the reference reduction order.
-__global__ void gdp_scan_kernel(float* out, float* state, float* snap, const float4* q,
-                                const float4* k, const float* v, const float* dec,
-                                const float* beta, const float* a_log, const float* dt_bias,
-                                unsigned n_tokens, unsigned heads, float decay_floor) {
+__global__ __launch_bounds__(128) void gdp_prep_kernel(float4* q, float4* k, float* dec, float* beta,
+                                                       const float* a_log, const float* dt_bias, unsigned heads,
+                                                       float decay_floor) {
+    const unsigned row = blockIdx.x;
+    const unsigned h = row % heads;
+    const unsigned lane = threadIdx.x % 32u;
+    const unsigned wave = threadIdx.x / 32u;
+    if (wave < 3u) {
+        const unsigned step = 3u * row + wave;
+        float4 key = k[step * 32u + lane];
+        const float norm = rsqrtf(warp_sum(key.x * key.x + key.y * key.y + key.z * key.z + key.w * key.w) + 1e-6f);
+        key.x *= norm;
+        key.y *= norm;
+        key.z *= norm;
+        key.w *= norm;
+        k[step * 32u + lane] = key;
+        if (lane == 0u) beta[step] = sigmoidf(beta[step]);
+    } else {
+        float4 query = q[row * 32u + lane];
+        const float norm =
+            rsqrtf(warp_sum(query.x * query.x + query.y * query.y + query.z * query.z + query.w * query.w) + 1e-6f) *
+            rsqrtf(128.0f);
+        query.x *= norm;
+        query.y *= norm;
+        query.z *= norm;
+        query.w *= norm;
+        q[row * 32u + lane] = query;
+        if (lane == 0u) {
+            const float ld = -expf(a_log[h]) * softplusf(dec[row] + dt_bias[h]);
+            dec[row] = expf(decay_floor < 0.0f ? fmaxf(ld, decay_floor) : ld);
+        }
+    }
+}
+
+__global__ void gdp_scan_kernel(float* out, float* state, float* snap, const float4* q, const float4* k,
+                                const float* v, const float* decay, const float* gain, unsigned n_tokens,
+                                unsigned heads) {
     const unsigned lane = threadIdx.x % 32u;
     const unsigned h = blockIdx.y;
     const unsigned col = blockIdx.x * 4u + threadIdx.x / 32u;
@@ -297,27 +330,19 @@ __global__ void gdp_scan_kernel(float* out, float* state, float* snap, const flo
     float sy = base[64];
     float sz = base[128];
     float sw = base[192];
-    const float a = -expf(a_log[h]);
-    const float b = dt_bias[h];
     for (unsigned t = 0; t < n_tokens; ++t) {
         const unsigned row = t * heads + h;
-        const float ld = a * softplusf(dec[row] + b);
-        const float decay = expf(decay_floor < 0.0f ? fmaxf(ld, decay_floor) : ld);
-        sx *= decay;
-        sy *= decay;
-        sz *= decay;
-        sw *= decay;
+        const float d = decay[row];
+        sx *= d;
+        sy *= d;
+        sz *= d;
+        sw *= d;
 #pragma unroll
         for (unsigned u = 0; u < 3u; ++u) {
             const unsigned step = 3u * row + u;
-            float4 key = k[step * 32u + lane];
-            const float norm = rsqrtf(warp_sum(key.x * key.x + key.y * key.y + key.z * key.z + key.w * key.w) + 1e-6f);
-            key.x *= norm;
-            key.y *= norm;
-            key.z *= norm;
-            key.w *= norm;
+            const float4 key = k[step * 32u + lane];
             const float pred = warp_sum(sx * key.x + sy * key.y + sz * key.z + sw * key.w);
-            const float delta = sigmoidf(beta[step]) * (v[step * 64u + col] - pred);
+            const float delta = gain[step] * (v[step * 64u + col] - pred);
             sx += key.x * delta;
             sy += key.y * delta;
             sz += key.z * delta;
@@ -330,14 +355,7 @@ __global__ void gdp_scan_kernel(float* out, float* state, float* snap, const flo
             saved[128] = sz;
             saved[192] = sw;
         }
-        float4 query = q[row * 32u + lane];
-        const float norm =
-            rsqrtf(warp_sum(query.x * query.x + query.y * query.y + query.z * query.z + query.w * query.w) + 1e-6f) *
-            rsqrtf(128.0f);
-        query.x *= norm;
-        query.y *= norm;
-        query.z *= norm;
-        query.w *= norm;
+        const float4 query = q[row * 32u + lane];
         const float value = warp_sum(sx * query.x + sy * query.y + sz * query.z + sw * query.w);
         if (lane == 0u) out[row * 64u + col] = value;
     }
@@ -773,27 +791,203 @@ __global__ void gemv_q8_kernel(float* out, const char* __restrict__ w, const flo
     }
 }
 
-__global__ void gemv_f32_kernel(float* out, const float* w, const float* x, unsigned n_tokens,
-                                unsigned cols, unsigned rows) {
+__device__ __forceinline__ uint32_t q8p_chunk_k(unsigned cols, unsigned c) {
+    const unsigned rem = cols - c * k_q8p_chunk_cols;
+    return rem >= k_q8p_chunk_cols ? 4u : rem / 128u;
+}
+
+__global__ void repack_q8_kernel(char* dst, const char* src, unsigned rows, unsigned cols, uint64_t stride) {
+    const uint64_t g = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+    const unsigned groups = cols / 4u;
+    if (g >= static_cast<uint64_t>(rows) * groups) return;
+    const unsigned row = static_cast<unsigned>(g / groups);
+    const unsigned i = static_cast<unsigned>(g % groups) * 4u;
+    const char* sr = src + static_cast<uint64_t>(row) * stride;
+    char* dr = dst + static_cast<uint64_t>(row) * stride;
+    const unsigned c = i / k_q8p_chunk_cols;
+    const unsigned r = i % k_q8p_chunk_cols;
+    const unsigned kk = r / 128u;
+    const unsigned lane = (r % 128u) / 4u;
+    const unsigned K = q8p_chunk_k(cols, c);
+    const char* b = sr + (i / 32u) * k_q8_block_bytes;
+    std::memcpy(dr + c * k_q8p_chunk_cols + lane * 4u * K + kk * 4u, b + 2 + i % 32u, 4);
+    if (i % 32u == 0u) {
+        const unsigned blk = (i % k_q8p_chunk_cols) / 32u;
+        const unsigned scale_at = c * 16u + (blk % 4u) * K + blk / 4u;
+        std::memcpy(dr + cols + scale_at * 2u, b, 2);
+    }
+}
+
+__device__ __forceinline__ float q8p_scale(uint32_t pair, unsigned hi) {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(hi ? pair >> 16 : pair & 0xffffu)));
+}
+
+__device__ __forceinline__ float q8p_dot4(uint32_t q, float4 v) {
+    float part = static_cast<float>(static_cast<int8_t>(q)) * v.x;
+    part += static_cast<float>(static_cast<int8_t>(q >> 8)) * v.y;
+    part += static_cast<float>(static_cast<int8_t>(q >> 16)) * v.z;
+    part += static_cast<float>(static_cast<int8_t>(q >> 24)) * v.w;
+    return part;
+}
+
+template <unsigned ROWS>
+__global__ void gemv_q8p_kernel(OutSegs segs, const char* __restrict__ w, const float* __restrict__ x,
+                                unsigned n_tokens, unsigned cols, unsigned rows, uint64_t stride) {
     const unsigned row = blockIdx.x * 4u + threadIdx.x / 32u;
     const unsigned lane = threadIdx.x & 31u;
-    const unsigned t0 = blockIdx.y * 8u;
+    if (row >= rows) return;
+    const char* wr = w + static_cast<uint64_t>(row) * stride;
+    const char* sc = wr + cols;
+    float acc[ROWS] = {};
+    const unsigned full = cols / k_q8p_chunk_cols;
+    for (unsigned c = 0; c < full; ++c) {
+        const uint4 q = *reinterpret_cast<const uint4*>(wr + c * k_q8p_chunk_cols + lane * 16u);
+        const uint2 s = *reinterpret_cast<const uint2*>(sc + (c * 16u + (lane / 8u) * 4u) * 2u);
+        const unsigned i = c * k_q8p_chunk_cols + lane * 4u;
+        float4 xv[ROWS][4];
+#pragma unroll
+        for (unsigned t = 0; t < ROWS; ++t) {
+            if (ROWS <= 2 || t < n_tokens) {
+#pragma unroll
+                for (unsigned kk = 0; kk < 4u; ++kk) {
+                    xv[t][kk] = *reinterpret_cast<const float4*>(x + static_cast<uint64_t>(t) * cols + i + kk * 128u);
+                }
+            }
+        }
+        const uint32_t qk[4] = {q.x, q.y, q.z, q.w};
+        const float sk[4] = {q8p_scale(s.x, 0), q8p_scale(s.x, 1), q8p_scale(s.y, 0), q8p_scale(s.y, 1)};
+#pragma unroll
+        for (unsigned kk = 0; kk < 4u; ++kk) {
+#pragma unroll
+            for (unsigned t = 0; t < ROWS; ++t) {
+                if (ROWS <= 2 || t < n_tokens) acc[t] += q8p_dot4(qk[kk], xv[t][kk]) * sk[kk];
+            }
+        }
+    }
+    const unsigned K = q8p_chunk_k(cols, full);
+    for (unsigned kk = 0; kk < K; ++kk) {
+        const unsigned base = full * k_q8p_chunk_cols;
+        const uint32_t q = *reinterpret_cast<const uint32_t*>(wr + base + lane * 4u * K + kk * 4u);
+        const unsigned short sb =
+            *reinterpret_cast<const unsigned short*>(sc + (full * 16u + (lane / 8u) * K + kk) * 2u);
+        const float scale = __half2float(__ushort_as_half(sb));
+        const unsigned i = base + kk * 128u + lane * 4u;
+#pragma unroll
+        for (unsigned t = 0; t < ROWS; ++t) {
+            if (ROWS <= 2 || t < n_tokens) {
+                acc[t] += q8p_dot4(q, *reinterpret_cast<const float4*>(x + static_cast<uint64_t>(t) * cols + i)) * scale;
+            }
+        }
+    }
+    unsigned seg = 0;
+    while (seg + 1u < segs.count && row >= segs.end[seg]) ++seg;
+    const unsigned seg_start = seg == 0u ? 0u : segs.end[seg - 1u];
+    const unsigned seg_rows = segs.end[seg] - seg_start;
+    float* const out = segs.out[seg];
+#pragma unroll
+    for (unsigned t = 0; t < ROWS; ++t) {
+        if (ROWS <= 2 || t < n_tokens) {
+            const float v = warp_sum(acc[t]);
+            if (lane == 0u) out[static_cast<uint64_t>(t) * seg_rows + (row - seg_start)] = v;
+        }
+    }
+}
+
+template <unsigned T, unsigned U>
+__global__ void gemv_f32_kernel(float* out, const float* __restrict__ w, const float* __restrict__ x,
+                                unsigned n_tokens, unsigned cols, unsigned rows) {
+    const unsigned row = blockIdx.x * 4u + threadIdx.x / 32u;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned t0 = blockIdx.y * T;
     if (row >= rows) return;
     const float* wr = w + static_cast<uint64_t>(row) * cols;
-    float acc[8] = {};
-    for (unsigned i = lane; i < cols; i += 32u) {
-        const float wv = wr[i];
+    float acc[T] = {};
+    for (unsigned i0 = lane; i0 < cols; i0 += 32u * U) {
+        float wv[U];
 #pragma unroll
-        for (unsigned t = 0; t < 8u; ++t) {
-            if (t0 + t < n_tokens) acc[t] = fmaf(wv, x[static_cast<uint64_t>(t0 + t) * cols + i], acc[t]);
+        for (unsigned u = 0; u < U; ++u) wv[u] = wr[i0 + 32u * u];
+#pragma unroll
+        for (unsigned u = 0; u < U; ++u) {
+            const unsigned i = i0 + 32u * u;
+#pragma unroll
+            for (unsigned t = 0; t < T; ++t) {
+                if (T <= 2 || t0 + t < n_tokens) acc[t] = fmaf(wv[u], x[static_cast<uint64_t>(t0 + t) * cols + i], acc[t]);
+            }
         }
     }
 #pragma unroll
-    for (unsigned t = 0; t < 8u; ++t) {
-        if (t0 + t < n_tokens) {
+    for (unsigned t = 0; t < T; ++t) {
+        if (T <= 2 || t0 + t < n_tokens) {
             const float v = warp_sum(acc[t]);
             if (lane == 0u) out[static_cast<uint64_t>(t0 + t) * rows + row] = v;
         }
+    }
+}
+
+template <unsigned TM, unsigned RM>
+__global__ __launch_bounds__(256) void gemm_f32_kernel(float* out, const float* __restrict__ w,
+                                                       const float* __restrict__ x, unsigned n_tokens,
+                                                       unsigned cols, unsigned rows) {
+    constexpr unsigned k_bk = 32;
+    constexpr unsigned k_tt = TM / 16u;
+    constexpr unsigned k_rt = RM / 16u;
+    __shared__ float xs[k_bk][TM + 4];
+    __shared__ float ws[k_bk][RM + 4];
+    const unsigned tid = threadIdx.x;
+    const unsigned t0 = blockIdx.y * TM;
+    const unsigned r0 = blockIdx.x * RM;
+    const unsigned tx = tid % 16u;
+    const unsigned ty = tid / 16u;
+    float acc[k_tt][k_rt] = {};
+    for (unsigned k0 = 0; k0 < cols; k0 += k_bk) {
+        for (unsigned i = tid; i < TM * k_bk / 4u; i += 256u) {
+            const unsigned t = i / (k_bk / 4u);
+            const unsigned kk = (i % (k_bk / 4u)) * 4u;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t0 + t < n_tokens) v = *reinterpret_cast<const float4*>(x + static_cast<uint64_t>(t0 + t) * cols + k0 + kk);
+            xs[kk + 0u][t] = v.x;
+            xs[kk + 1u][t] = v.y;
+            xs[kk + 2u][t] = v.z;
+            xs[kk + 3u][t] = v.w;
+        }
+        for (unsigned i = tid; i < RM * k_bk / 4u; i += 256u) {
+            const unsigned r = i / (k_bk / 4u);
+            const unsigned kk = (i % (k_bk / 4u)) * 4u;
+            const float4 v = *reinterpret_cast<const float4*>(w + static_cast<uint64_t>(r0 + r) * cols + k0 + kk);
+            ws[kk + 0u][r] = v.x;
+            ws[kk + 1u][r] = v.y;
+            ws[kk + 2u][r] = v.z;
+            ws[kk + 3u][r] = v.w;
+        }
+        __syncthreads();
+        float part[k_tt][k_rt] = {};
+#pragma unroll 8
+        for (unsigned kk = 0; kk < k_bk; ++kk) {
+            float xv[k_tt];
+            float wv[k_rt];
+#pragma unroll
+            for (unsigned a = 0; a < k_tt; ++a) xv[a] = xs[kk][ty + 16u * a];
+#pragma unroll
+            for (unsigned b = 0; b < k_rt; ++b) wv[b] = ws[kk][tx + 16u * b];
+#pragma unroll
+            for (unsigned a = 0; a < k_tt; ++a) {
+#pragma unroll
+                for (unsigned b = 0; b < k_rt; ++b) part[a][b] = fmaf(xv[a], wv[b], part[a][b]);
+            }
+        }
+#pragma unroll
+        for (unsigned a = 0; a < k_tt; ++a) {
+#pragma unroll
+            for (unsigned b = 0; b < k_rt; ++b) acc[a][b] += part[a][b];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned a = 0; a < k_tt; ++a) {
+        const unsigned t = t0 + ty + 16u * a;
+        if (t >= n_tokens) continue;
+#pragma unroll
+        for (unsigned b = 0; b < k_rt; ++b) out[static_cast<uint64_t>(t) * rows + r0 + tx + 16u * b] = acc[a][b];
     }
 }
 
@@ -868,82 +1062,6 @@ __global__ void build_lists_kernel(int32_t* lists, int32_t* counts, const int32_
     if (lane == 0u) counts[e] = static_cast<int32_t>(written);
 }
 
-// 64 weight rows x 16 routes per block; MXFP4 weights are exact BF16, the FP32 activation is split
-// into three BF16 terms so the WMMA sees its low bits; the three products accumulate separately.
-__global__ __launch_bounds__(128) void experts_mm_wmma_kernel(float* out, const float* x,
-                                                              const int32_t* lists,
-                                                              const int32_t* counts,
-                                                              const char* weights,
-                                                              unsigned list_cap, unsigned top_k,
-                                                              unsigned cols, unsigned rows,
-                                                              uint64_t stride, bool up,
-                                                              float clamp_scale) {
-#if defined(__GFX11__)
-    using b16 = __bf16 __attribute__((ext_vector_type(16)));
-    const unsigned e = blockIdx.y;
-    const unsigned count = static_cast<unsigned>(counts[e]);
-    if (blockIdx.z * 16u >= count) return;
-    const int32_t* list = lists + static_cast<uint64_t>(e) * list_cap;
-    const unsigned tid = threadIdx.x;
-    const unsigned lane = tid % 32u;
-    const unsigned wave = tid / 32u;
-    const unsigned r0 = blockIdx.x * 64u;
-    const char* base = weights + (static_cast<uint64_t>(e) * rows + r0) * stride;
-    __shared__ __bf16 w[64][40];
-    __shared__ __bf16 a[3][16][40];
-    for (unsigned first = blockIdx.z * 16u; first < count; first += 16u * gridDim.z) {
-        const unsigned item = first + tid / 8u;
-        const unsigned p = item < count ? static_cast<unsigned>(list[item]) : 0u;
-        const uint64_t src = static_cast<uint64_t>(up ? p / top_k : p) * cols;
-        float8 acc[3] = {};
-        for (unsigned k = 0; k < cols; k += 32u) {
-            const unsigned col = (tid % 8u) * 4u;
-            const float4 v = *reinterpret_cast<const float4*>(x + src + k + col);
-#pragma unroll
-            for (unsigned i = 0; i < 4u; ++i) {
-                float f = reinterpret_cast<const float*>(&v)[i];
-#pragma unroll
-                for (int j = 0; j < 3; ++j) {
-                    const __bf16 piece = static_cast<__bf16>(f);
-                    a[j][tid / 8u][col + i] = piece;
-                    f -= static_cast<float>(piece);
-                }
-            }
-#pragma unroll
-            for (unsigned r = tid / 8u; r < 64u; r += 16u) {
-                const float4 b = mxfp4_value4(base + r * stride, k + col);
-#pragma unroll
-                for (unsigned i = 0; i < 4u; ++i) w[r][col + i] = static_cast<__bf16>(reinterpret_cast<const float*>(&b)[i]);
-            }
-            __syncthreads();
-#pragma unroll
-            for (unsigned i = 0; i < 32u; i += 16u) {
-                b16 wr;
-                __builtin_memcpy(&wr, &w[wave * 16u + lane % 16u][i], sizeof(wr));
-#pragma unroll
-                for (unsigned j = 0; j < 3u; ++j) {
-                    b16 xr;
-                    __builtin_memcpy(&xr, &a[j][lane % 16u][i], sizeof(xr));
-                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[j]);
-                }
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 8u; ++i) {
-            const unsigned at = first + i * 2u + lane / 16u;
-            if (at >= count) continue;
-            const float y = acc[0][i] + (acc[1][i] + acc[2][i]);
-            out[static_cast<uint64_t>(list[at]) * rows + r0 + wave * 16u + lane % 16u] =
-                up ? clamp_sqreluf(y, clamp_scale) : y;
-        }
-    }
-#else
-    (void)out; (void)x; (void)lists; (void)counts; (void)weights; (void)list_cap; (void)top_k;
-    (void)cols; (void)rows; (void)stride; (void)up; (void)clamp_scale;
-#endif
-}
-
 __global__ __launch_bounds__(128) void experts_mm_fma_kernel(float* out, const float* x,
                                                              const int32_t* lists,
                                                              const int32_t* counts,
@@ -999,6 +1117,162 @@ __global__ __launch_bounds__(128) void experts_mm_fma_kernel(float* out, const f
                     up ? clamp_sqreluf(y, clamp_scale) : y;
             }
         }
+    }
+}
+
+inline constexpr unsigned k_planes = k_planes_count;
+inline constexpr int k_gemm_f32_min_tokens = 32;
+inline constexpr unsigned k_planes_chunks = 4;
+inline constexpr unsigned k_planes_groups = 2;
+inline constexpr int k_planes_rows = 64 * k_planes_groups;
+
+unsigned grouped_split(int n_tokens) { return n_tokens >= 2048 ? 4u : n_tokens >= 512 ? 2u : 1u; }
+
+__device__ __forceinline__ uint32_t byte_window(const uint32_t* r, unsigned offset) {
+    return offset % 4u == 0u ? r[offset / 4u] : __builtin_amdgcn_alignbyte(r[offset / 4u + 1u], r[offset / 4u], offset % 4u);
+}
+
+__device__ __forceinline__ void e2m1_bf16x4(uint32_t n, uint32_t& w01, uint32_t& w23) {
+    const uint32_t mag = n & 0x07070707u;
+    const uint32_t hi = __builtin_amdgcn_perm(0x40404040u, 0x3f3f3f00u, mag) | ((n & 0x08080808u) << 4);
+    const uint32_t lo = __builtin_amdgcn_perm(0xc0804000u, 0xc0800000u, mag);
+    w01 = __builtin_amdgcn_perm(hi, lo, 0x05010400u);
+    w23 = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
+}
+
+template <unsigned P, unsigned CH, unsigned RG, bool UP>
+__global__ __launch_bounds__(128) void experts_planes_kernel(void* out, const __bf16* xp, uint64_t x_plane,
+                                                           const int32_t* lists, const int32_t* counts,
+                                                           const char* weights, unsigned list_cap,
+                                                           unsigned top_k, unsigned cols, unsigned rows,
+                                                           uint64_t stride, uint64_t out_plane,
+                                                           float clamp_scale) {
+#if defined(__GFX11__)
+    using b16 = __bf16 __attribute__((ext_vector_type(16)));
+    constexpr unsigned k_routes = 16u * CH;
+    constexpr unsigned k_blocks = 4u;
+    const unsigned e = blockIdx.y;
+    const unsigned count = static_cast<unsigned>(counts[e]);
+    if (blockIdx.z * k_routes >= count) return;
+    const int32_t* list = lists + static_cast<uint64_t>(e) * list_cap;
+    const unsigned lane = threadIdx.x % 32u;
+    const unsigned wave = threadIdx.x / 32u;
+    const unsigned row0 = blockIdx.x * 64u * RG + wave * 16u * RG;
+    const char* wrow[RG];
+#pragma unroll
+    for (unsigned g = 0; g < RG; ++g) {
+        wrow[g] = weights + (static_cast<uint64_t>(e) * rows + row0 + g * 16u + lane % 16u) * stride;
+    }
+    for (unsigned first = blockIdx.z * k_routes; first < count; first += k_routes * gridDim.z) {
+        const unsigned chunks = min((count - first + 15u) / 16u, CH);
+        const __bf16* src[CH];
+#pragma unroll
+        for (unsigned c = 0; c < CH; ++c) {
+            const unsigned item = first + c * 16u + lane % 16u;
+            const unsigned p = item < count ? static_cast<unsigned>(list[item]) : 0u;
+            src[c] = xp + static_cast<uint64_t>(UP ? p / top_k : p) * cols;
+        }
+        float8 acc[RG][CH] = {};
+        for (unsigned kb = 0; kb < cols / 32u; kb += k_blocks) {
+            uint32_t r[RG][17];
+#pragma unroll
+            for (unsigned g = 0; g < RG; ++g) {
+                const uintptr_t at = reinterpret_cast<uintptr_t>(wrow[g]) + kb * k_mxfp4_block_bytes;
+                const unsigned sh = static_cast<unsigned>(at & 3u);
+                const uint32_t* d = reinterpret_cast<const uint32_t*>(at - sh);
+                uint32_t raw[18];
+#pragma unroll
+                for (unsigned q = 0; q < 17u; ++q) raw[q] = d[q];
+                raw[17] = sh != 0u ? d[17] : 0u;
+#pragma unroll
+                for (unsigned q = 0; q < 17u; ++q) r[g][q] = __builtin_amdgcn_alignbyte(raw[q + 1u], raw[q], sh);
+            }
+#pragma unroll
+            for (unsigned b = 0; b < k_blocks; ++b) {
+                b16 wlo[RG];
+                b16 whi[RG];
+                float scale[RG];
+#pragma unroll
+                for (unsigned g = 0; g < RG; ++g) {
+                    scale[g] = mxfp4_scale(static_cast<uint8_t>(byte_window(r[g], b * 17u) & 255u));
+                    uint32_t lo[8];
+                    uint32_t hi[8];
+#pragma unroll
+                    for (unsigned q = 0; q < 4u; ++q) {
+                        const uint32_t n = byte_window(r[g], b * 17u + 1u + q * 4u);
+                        e2m1_bf16x4(n & 0x0f0f0f0fu, lo[2u * q], lo[2u * q + 1u]);
+                        e2m1_bf16x4((n >> 4) & 0x0f0f0f0fu, hi[2u * q], hi[2u * q + 1u]);
+                    }
+                    __builtin_memcpy(&wlo[g], lo, sizeof(lo));
+                    __builtin_memcpy(&whi[g], hi, sizeof(hi));
+                }
+#pragma unroll
+                for (unsigned c = 0; c < CH; ++c) {
+                    if (c >= chunks) continue;
+                    float8 blk[RG] = {};
+#pragma unroll
+                    for (unsigned j = 0; j < P; ++j) {
+                        const __bf16* xs = src[c] + j * x_plane + (kb + b) * 32u;
+                        b16 x0;
+                        b16 x1;
+                        __builtin_memcpy(&x0, xs, sizeof(x0));
+                        __builtin_memcpy(&x1, xs + 16, sizeof(x1));
+#pragma unroll
+                        for (unsigned g = 0; g < RG; ++g) {
+                            blk[g] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(x0, wlo[g], blk[g]);
+                            blk[g] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(x1, whi[g], blk[g]);
+                        }
+                    }
+#pragma unroll
+                    for (unsigned g = 0; g < RG; ++g) {
+#pragma unroll
+                        for (unsigned i = 0; i < 8u; ++i) acc[g][c][i] = fmaf(scale[g], blk[g][i], acc[g][c][i]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned c = 0; c < CH; ++c) {
+            if (c >= chunks) continue;
+#pragma unroll
+            for (unsigned i = 0; i < 8u; ++i) {
+                const unsigned at = first + c * 16u + i * 2u + lane / 16u;
+                if (at >= count) continue;
+                const uint64_t slot = static_cast<uint64_t>(list[at]);
+#pragma unroll
+                for (unsigned g = 0; g < RG; ++g) {
+                    const uint64_t o = slot * rows + row0 + g * 16u + lane % 16u;
+                    if constexpr (UP) {
+                        float y = clamp_sqreluf(acc[g][c][i], clamp_scale);
+#pragma unroll
+                        for (unsigned j = 0; j < P; ++j) {
+                            const __bf16 piece = static_cast<__bf16>(y);
+                            static_cast<__bf16*>(out)[j * out_plane + o] = piece;
+                            y -= static_cast<float>(piece);
+                        }
+                    } else {
+                        static_cast<float*>(out)[o] = acc[g][c][i];
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)out; (void)xp; (void)x_plane; (void)lists; (void)counts; (void)weights; (void)list_cap;
+    (void)top_k; (void)cols; (void)rows; (void)stride; (void)out_plane; (void)clamp_scale;
+#endif
+}
+
+template <unsigned P>
+__global__ void split_planes_kernel(__bf16* out, const float* x, uint64_t n) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float f = x[i];
+#pragma unroll
+    for (unsigned j = 0; j < P; ++j) {
+        const __bf16 piece = static_cast<__bf16>(f);
+        out[j * n + i] = piece;
+        f -= static_cast<float>(piece);
     }
 }
 
@@ -1114,7 +1388,15 @@ void wide_write(float* wide, const float* u, const float* u_add, const float* wr
 void rms_norm(float* out, const float* x, const float* w, int rows, int cols, int out_row_offset,
               float eps, Stream stream) {
     if (rows <= 0) return;
-    rms_norm_kernel<<<rows, 256, 0, stream>>>(out, x, w, cols, out_row_offset, eps);
+    rms_norm_kernel<<<rows, 256, 0, stream>>>(out, x, w, cols, out_row_offset, cols, eps);
+    launched();
+}
+
+void rms_norm_strided(float* out, int out_stride, const float* x, const float* w, int rows, int cols, float eps,
+                      Stream stream) {
+    SEPPIA_CHECK(out_stride >= cols, "mistral5::rms_norm_strided: bad stride");
+    if (rows <= 0) return;
+    rms_norm_kernel<<<rows, 256, 0, stream>>>(out, x, w, cols, 0, out_stride, eps);
     launched();
 }
 
@@ -1149,13 +1431,16 @@ void conv_silu(float* out, float* hist, float* hist_snap, const float* x, const 
     launched();
 }
 
-void gdp_scan(float* out, float* state, float* state_snap, const float* q, const float* k,
-              const float* v, const float* decay_raw, const float* beta_raw, const float* a_log,
-              const float* dt_bias, int n_tokens, int heads, float decay_floor, Stream stream) {
+void gdp_scan(float* out, float* state, float* state_snap, float* q, float* k, const float* v, float* decay_raw,
+              float* beta_raw, const float* a_log, const float* dt_bias, int n_tokens, int heads, float decay_floor,
+              Stream stream) {
     SEPPIA_CHECK(n_tokens > 0 && heads > 0, "mistral5::gdp_scan: bad shape");
+    gdp_prep_kernel<<<static_cast<unsigned>(n_tokens * heads), 128, 0, stream>>>(
+        reinterpret_cast<float4*>(q), reinterpret_cast<float4*>(k), decay_raw, beta_raw, a_log, dt_bias,
+        static_cast<unsigned>(heads), decay_floor);
     gdp_scan_kernel<<<dim3(k_gdp_v_dim / 4, heads), 128, 0, stream>>>(
         out, state, state_snap, reinterpret_cast<const float4*>(q), reinterpret_cast<const float4*>(k), v,
-        decay_raw, beta_raw, a_log, dt_bias, n_tokens, heads, decay_floor);
+        decay_raw, beta_raw, n_tokens, heads);
     launched();
 }
 
@@ -1245,9 +1530,59 @@ void gemv_q8(float* out, const void* w, const float* x, int n_tokens, int cols, 
 
 void gemv_f32(float* out, const float* w, const float* x, int n_tokens, int cols, int rows,
               Stream stream) {
-    gemv_f32_kernel<<<dim3(blocks_for(rows, 4), blocks_for(n_tokens, 8)), 128, 0, stream>>>(
-        out, w, x, n_tokens, cols, rows);
+    SEPPIA_CHECK(n_tokens > 0 && cols > 0 && rows > 0, "mistral5::gemv_f32: bad shape");
+    const unsigned grid_x = blocks_for(rows, 4);
+    if (n_tokens == 1 && cols % 768 == 0) {
+        gemv_f32_kernel<1, 24><<<grid_x, 128, 0, stream>>>(out, w, x, n_tokens, cols, rows);
+    } else if (n_tokens == 2 && cols % 256 == 0) {
+        gemv_f32_kernel<2, 8><<<grid_x, 128, 0, stream>>>(out, w, x, n_tokens, cols, rows);
+    } else if (n_tokens >= k_gemm_f32_min_tokens && cols % 32 == 0 && rows % 64 == 0) {
+        gemm_f32_kernel<64, 64><<<dim3(rows / 64, blocks_for(n_tokens, 64)), 256, 0, stream>>>(out, w, x, n_tokens,
+                                                                                            cols, rows);
+    } else {
+        gemv_f32_kernel<8, 1><<<dim3(grid_x, blocks_for(n_tokens, 8)), 128, 0, stream>>>(out, w, x, n_tokens,
+                                                                                        cols, rows);
+    }
     launched();
+}
+
+void repack_q8(void* dst, const void* src, int rows, int cols, Stream stream) {
+    SEPPIA_CHECK(q8_packable(cols) && rows > 0, "mistral5::repack_q8: bad shape");
+    const uint64_t groups = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 4);
+    repack_q8_kernel<<<blocks_for(groups, 256), 256, 0, stream>>>(static_cast<char*>(dst),
+                                                                  static_cast<const char*>(src), rows, cols,
+                                                                  q8_row_bytes(cols));
+    launched();
+}
+
+void gemv_q8_packed_segs(const OutSegs& segs, const void* w, const float* x, int n_tokens, int cols, int rows,
+                         Stream stream) {
+    SEPPIA_CHECK(n_tokens > 0 && n_tokens <= k_max_gemv_tokens && q8_packable(cols) && segs.count >= 1 &&
+                     segs.count <= static_cast<unsigned>(k_max_out_segs) &&
+                     segs.end[segs.count - 1] == static_cast<unsigned>(rows),
+                 "mistral5::gemv_q8_packed: bad shape");
+    const char* wp = static_cast<const char*>(w);
+    const uint64_t stride = q8_row_bytes(cols);
+    const unsigned grid = blocks_for(rows, 4);
+    if (n_tokens == 1) {
+        gemv_q8p_kernel<1><<<grid, 128, 0, stream>>>(segs, wp, x, n_tokens, cols, rows, stride);
+    } else if (n_tokens == 2) {
+        gemv_q8p_kernel<2><<<grid, 128, 0, stream>>>(segs, wp, x, n_tokens, cols, rows, stride);
+    } else if (n_tokens <= 4) {
+        gemv_q8p_kernel<4><<<grid, 128, 0, stream>>>(segs, wp, x, n_tokens, cols, rows, stride);
+    } else {
+        gemv_q8p_kernel<8><<<grid, 128, 0, stream>>>(segs, wp, x, n_tokens, cols, rows, stride);
+    }
+    launched();
+}
+
+void gemv_q8_packed(float* out, const void* w, const float* x, int n_tokens, int cols, int rows,
+                    Stream stream) {
+    OutSegs segs{};
+    segs.out[0] = out;
+    segs.end[0] = static_cast<unsigned>(rows);
+    segs.count = 1;
+    gemv_q8_packed_segs(segs, w, x, n_tokens, cols, rows, stream);
 }
 
 void experts_up(float* h, const float* latent, const int32_t* idx, const void* w_up, int n_tokens,
@@ -1282,17 +1617,41 @@ void experts_mm(float* out, const float* x, const int32_t* lists, const int32_t*
                 float clamp_scale, Stream stream) {
     SEPPIA_CHECK(cols % 128 == 0 && rows % 64 == 0, "mistral5::experts_mm: bad shape");
     const uint64_t stride = mxfp4_row_bytes(cols);
-    const dim3 grid(rows / 64, experts, n_tokens >= 2048 ? 4 : n_tokens >= 512 ? 2 : 1);
+    const dim3 grid(rows / 64, experts, grouped_split(n_tokens));
+    experts_mm_fma_kernel<<<grid, 128, 0, stream>>>(out, x, lists, counts, static_cast<const char*>(w),
+                                                   n_tokens, top_k, cols, rows, stride, up, clamp_scale);
+    launched();
+}
+
+bool experts_planes_supported(int latent_dim, int ff) {
     static const bool has_wmma = device_has_wmma();
-    if (has_wmma) {
-        experts_mm_wmma_kernel<<<grid, 128, 0, stream>>>(out, x, lists, counts, static_cast<const char*>(w),
-                                                        n_tokens, top_k, cols, rows, stride, up,
-                                                        clamp_scale);
-    } else {
-        experts_mm_fma_kernel<<<grid, 128, 0, stream>>>(out, x, lists, counts, static_cast<const char*>(w),
-                                                       n_tokens, top_k, cols, rows, stride, up,
-                                                       clamp_scale);
-    }
+    return has_wmma && latent_dim % k_planes_rows == 0 && ff % k_planes_rows == 0;
+}
+
+void experts_up_planes(__nv_bfloat16* h_planes, __nv_bfloat16* x_planes, const float* latent,
+                       const int32_t* lists, const int32_t* counts, const void* w, int n_tokens, int top_k,
+                       int experts, int latent_dim, int ff, float clamp_scale, Stream stream) {
+    SEPPIA_CHECK(experts_planes_supported(latent_dim, ff), "mistral5::experts_up_planes: unsupported");
+    const uint64_t x_plane = static_cast<uint64_t>(n_tokens) * latent_dim;
+    split_planes_kernel<k_planes><<<static_cast<unsigned>((x_plane + 255u) / 256u), 256, 0, stream>>>(
+        reinterpret_cast<__bf16*>(x_planes), latent, x_plane);
+    experts_planes_kernel<k_planes, k_planes_chunks, k_planes_groups, true>
+        <<<dim3(ff / k_planes_rows, experts, grouped_split(n_tokens)), 128, 0, stream>>>(
+            h_planes, reinterpret_cast<const __bf16*>(x_planes), x_plane, lists, counts,
+            static_cast<const char*>(w), n_tokens, top_k, latent_dim, ff, mxfp4_row_bytes(latent_dim),
+            static_cast<uint64_t>(n_tokens) * top_k * ff, clamp_scale);
+    launched();
+}
+
+void experts_down_planes(float* parts, const __nv_bfloat16* h_planes, const int32_t* lists,
+                         const int32_t* counts, const void* w, int n_tokens, int top_k, int experts, int ff,
+                         int latent_dim, Stream stream) {
+    SEPPIA_CHECK(experts_planes_supported(latent_dim, ff), "mistral5::experts_down_planes: unsupported");
+    experts_planes_kernel<k_planes, k_planes_chunks, k_planes_groups, false>
+        <<<dim3(latent_dim / k_planes_rows, experts, grouped_split(n_tokens)), 128, 0, stream>>>(
+            parts, reinterpret_cast<const __bf16*>(h_planes), static_cast<uint64_t>(n_tokens) * top_k * ff,
+            lists, counts, static_cast<const char*>(w), n_tokens, top_k, ff, latent_dim, mxfp4_row_bytes(ff), 0,
+            0.0f);
     launched();
 }
 

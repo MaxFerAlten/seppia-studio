@@ -6,9 +6,7 @@
 #include "seppia/bf16.h"
 #include "seppia/types.h"
 #ifndef SEPPIA_HIP_BACKEND
-#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_runtime_api.h>
-#endif  // keep the original CUDA transitive include for shared TUs
 #endif
 
 #include <array>

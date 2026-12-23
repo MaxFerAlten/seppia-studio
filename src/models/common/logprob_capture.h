@@ -4,7 +4,14 @@
 #include "core/stream.h"
 #include "seppia/engine.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+// capture()/drain() carry cudaStream_t; the alias keeps them source-compatible
+// under the HIP backend (same seam pattern as hybrid.h / graph.h).
+#define cudaStream_t hipStream_t
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
 #include <functional>

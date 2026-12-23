@@ -24,6 +24,18 @@ constexpr std::size_t q8_row_bytes(int cols) noexcept {
     return static_cast<std::size_t>(cols / k_q8_block_elems) * k_q8_block_bytes;
 }
 
+inline constexpr unsigned k_q8p_chunk_cols = 512;
+
+inline constexpr int k_max_out_segs = 6;
+
+struct OutSegs {
+    float* out[k_max_out_segs] = {};
+    unsigned end[k_max_out_segs] = {};
+    unsigned count = 0;
+};
+
+constexpr bool q8_packable(int cols) noexcept { return cols > 0 && cols % 256 == 0; }
+
 constexpr std::size_t mxfp4_row_bytes(int cols) noexcept {
     return static_cast<std::size_t>(cols / k_q8_block_elems) * k_mxfp4_block_bytes;
 }
@@ -45,6 +57,9 @@ void wide_write(float* wide, const float* u, const float* u_add, const float* wr
 void rms_norm(float* out, const float* x, const float* w, int rows, int cols, int out_row_offset,
               float eps, Stream stream);
 
+void rms_norm_strided(float* out, int out_stride, const float* x, const float* w, int rows, int cols, float eps,
+                      Stream stream);
+
 void layer_norm(float* out, const float* x, const float* gamma, const float* beta, int rows,
                 int cols, int out_row_offset, const int32_t* row_offset_dev, float eps,
                 Stream stream);
@@ -54,9 +69,9 @@ void sqrelu(float* x, std::size_t count, float clamp_scale, Stream stream);
 void conv_silu(float* out, float* hist, float* hist_snap, const float* x, const float* weight,
                int n_tokens, int channels, int kernel, Stream stream);
 
-void gdp_scan(float* out, float* state, float* state_snap, const float* q, const float* k,
-              const float* v, const float* decay_raw, const float* beta_raw, const float* a_log,
-              const float* dt_bias, int n_tokens, int heads, float decay_floor, Stream stream);
+void gdp_scan(float* out, float* state, float* state_snap, float* q, float* k, const float* v, float* decay_raw,
+              float* beta_raw, const float* a_log, const float* dt_bias, int n_tokens, int heads, float decay_floor,
+              Stream stream);
 
 void gated_norm(float* out, const float* o, const float* gate, const float* weight, int n_tokens,
                 int groups, int group_dim, float eps, Stream stream);
@@ -81,6 +96,14 @@ void gemv_q8(float* out, const void* w, const float* x, int n_tokens, int cols, 
 void gemv_f32(float* out, const float* w, const float* x, int n_tokens, int cols, int rows,
               Stream stream);
 
+void repack_q8(void* dst, const void* src, int rows, int cols, Stream stream);
+
+void gemv_q8_packed(float* out, const void* w, const float* x, int n_tokens, int cols, int rows,
+                    Stream stream);
+
+void gemv_q8_packed_segs(const OutSegs& segs, const void* w, const float* x, int n_tokens, int cols, int rows,
+                         Stream stream);
+
 void experts_up(float* h, const float* latent, const int32_t* idx, const void* w_up, int n_tokens,
                 int top_k, int latent_dim, int ff, float clamp_scale, Stream stream);
 
@@ -94,6 +117,18 @@ void build_lists(int32_t* lists, int32_t* counts, const int32_t* idx, int n_toke
 void experts_mm(float* out, const float* x, const int32_t* lists, const int32_t* counts,
                 const void* w, int n_tokens, int top_k, int experts, int cols, int rows, bool up,
                 float clamp_scale, Stream stream);
+
+inline constexpr int k_planes_count = 1;
+
+bool experts_planes_supported(int latent_dim, int ff);
+
+void experts_up_planes(__nv_bfloat16* h_planes, __nv_bfloat16* x_planes, const float* latent,
+                       const int32_t* lists, const int32_t* counts, const void* w, int n_tokens, int top_k,
+                       int experts, int latent_dim, int ff, float clamp_scale, Stream stream);
+
+void experts_down_planes(float* parts, const __nv_bfloat16* h_planes, const int32_t* lists,
+                         const int32_t* counts, const void* w, int n_tokens, int top_k, int experts, int ff,
+                         int latent_dim, Stream stream);
 
 void reduce_routes(float* out, const float* parts, const float* wts, int n_tokens, int top_k,
                    int dim, Stream stream);

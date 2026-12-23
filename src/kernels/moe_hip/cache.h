@@ -40,30 +40,40 @@ struct Table {
     int experts = 0;
     int slots = 0;
     int live_slots = 0;
+    int fetch_scratch_slots = 0;
     int min_occupied_slots = 0;
     bool has_remapped = false;
     Plane planes[k_max_planes]{};
     int plane_count = 0;
 
-    bool is_backed() const noexcept { return slots > 0; }
-    bool active() const noexcept { return slots > 0 && (live_slots < experts || has_remapped); }
+    bool is_backed() const noexcept { return slots > 0 || fetch_scratch_slots > 0; }
+    bool active() const noexcept {
+        return is_backed() && (live_slots < experts || has_remapped || fetch_scratch_slots > 0);
+    }
 };
 
 static_assert(std::is_trivially_copyable_v<Table>);
 static_assert(std::is_trivially_copyable_v<StagePlanes>);
 
-std::size_t bytes(int experts, int slots) noexcept;
-Table bind(void* base, int experts, int slots);
+std::size_t bytes(int experts, int slots, int fetch_scratch_slots = 0) noexcept;
+Table bind(void* base, int experts, int slots, int fetch_scratch_slots = 0);
 void seed(const Table& t, hipStream_t stream);
 void resize(Table& t, int live_slots, hipStream_t stream);
-void remap(const Table& t, const int32_t* idx, int n, int32_t* out, hipStream_t stream);
+void remap(const Table& t, const int32_t* idx, int n, int32_t* out, hipStream_t stream,
+           bool enable_pdl = false);
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
                  TileDesc* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
                  hipStream_t stream);
+void split_tiles_by_slot_map(const int32_t* slot_table_dev, const int32_t* miss_slot_map_dev,
+                             int experts, const RouteWork& work, TileDesc* hit_tiles,
+                             int32_t* hit_n, TileDesc* miss_tiles, int32_t* miss_n,
+                             hipStream_t stream);
 void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  const int32_t* miss_experts, const int32_t* miss_exp_n, int start, int cap,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
                  const StagePlanes& stage, int sms, hipStream_t stream);
-void fill(const Table& t, int sms, hipStream_t stream);
+void fill(const Table& t, int sms, hipStream_t stream, bool enable_pdl = false);
+void fill_split(const Table& t, int sms, hipStream_t stream, hipStream_t aux,
+                hipEvent_t up_ready, hipEvent_t down_ready);
 
 }  // namespace seppia::kernels::moe::cache

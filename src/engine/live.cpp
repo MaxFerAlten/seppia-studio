@@ -13,20 +13,29 @@
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "image/image.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/blas_hip/blas.h"
+#else
 #include "kernels/blas/blas.h"
+#endif
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
+#include "models/mistral5/mistral5.h"
+#include "models/qwen4/qwen4.h"
+#ifndef SEPPIA_HIP_BACKEND
+// CUDA-only families: their headers pull CUDA-only kernel chains and their
+// register_family implementations live in non-ported TUs (docs/HIP.md).
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
-#include "models/mistral5/mistral5.h"
 #include "models/nemochonk/nemochonk.h"
 #include "models/qwen35/qwen35.h"
-#include "models/qwen4/qwen4.h"
+#endif
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
+#include "seppia/vram.h"
 
 #ifdef SEPPIA_HIP_BACKEND
 #include <hip/hip_runtime.h>
@@ -67,12 +76,15 @@ namespace seppia {
 void register_builtin_models() {
     static std::once_flag once;
     std::call_once(once, [] {
-        models::inkling2::register_family();
-        models::qwen35::register_family();
         models::qwen4::register_family();
         models::mistral5::register_family();
+#ifndef SEPPIA_HIP_BACKEND
+        // CUDA-only families: not ported to HIP, not registered (docs/HIP.md).
+        models::inkling2::register_family();
+        models::qwen35::register_family();
         models::deepseek::register_family();
         models::nemochonk::register_family();
+#endif
     });
 }
 

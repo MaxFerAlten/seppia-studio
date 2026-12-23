@@ -3,7 +3,35 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP has the full graph-capture API; only instantiate differs (the 3-arg
+// CUDA cudaGraphInstantiate(exec, graph, 0) maps to hipGraphInstantiateWithFlags).
+#include <hip/hip_runtime.h>
+// seppia::Stream (hipStream_t) for the GraphCache insert/clear defaults below.
+#include "seppia/types.h"
+#define cudaStream_t hipStream_t
+#define cudaGraph_t hipGraph_t
+#define cudaGraphExec_t hipGraphExec_t
+#define cudaError_t hipError_t
+#define cudaSuccess hipSuccess
+#define cudaGetLastError hipGetLastError
+#define cudaGetErrorName hipGetErrorName
+#define cudaStreamCaptureStatus hipStreamCaptureStatus
+#define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
+#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaStreamCaptureStatusInvalidated hipStreamCaptureStatusInvalidated
+#define cudaStreamBeginCapture hipStreamBeginCapture
+#define cudaStreamEndCapture hipStreamEndCapture
+#define cudaStreamGetCaptureInfo hipStreamGetCaptureInfo
+#define cudaGraphLaunch hipGraphLaunch
+#define cudaGraphUpload hipGraphUpload
+#define cudaGraphDestroy hipGraphDestroy
+#define cudaGraphExecDestroy hipGraphExecDestroy
+#define cudaGraphInstantiate(pExec, graph, flags) \
+    hipGraphInstantiateWithFlags((pExec), (graph), (flags))
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -52,7 +80,7 @@ struct CaptureGuard {
         if (!active) return;
         cudaGraph_t discarded = nullptr;
         (void)cudaStreamEndCapture(stream, &discarded);
-        if (discarded) cudaGraphDestroy(discarded);
+        if (discarded) (void)cudaGraphDestroy(discarded);
         (void)cudaGetLastError();
     }
     CaptureGuard(const CaptureGuard&) = delete;
@@ -64,7 +92,7 @@ struct GraphHandle {
     cudaGraph_t graph = nullptr;
     GraphHandle() = default;
     ~GraphHandle() noexcept {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) (void)cudaGraphDestroy(graph);
     }
     GraphHandle(const GraphHandle&) = delete;
     GraphHandle& operator=(const GraphHandle&) = delete;
@@ -74,7 +102,7 @@ struct GraphExecHandle {
     cudaGraphExec_t exec = nullptr;
     GraphExecHandle() = default;
     ~GraphExecHandle() noexcept {
-        if (exec) cudaGraphExecDestroy(exec);
+        if (exec) (void)cudaGraphExecDestroy(exec);
     }
     GraphExecHandle(const GraphExecHandle&) = delete;
     GraphExecHandle& operator=(const GraphExecHandle&) = delete;
@@ -125,7 +153,7 @@ struct GraphCache {
                                            });
             if (victim->exec) {
                 if (stream != nullptr) cuda::sync_setup(stream);
-                cudaGraphExecDestroy(victim->exec);
+                (void)cudaGraphExecDestroy(victim->exec);
             }
             entries.erase(victim);
         }
@@ -139,7 +167,7 @@ struct GraphCache {
         }
         for (auto& entry : entries) {
             if (entry.exec) {
-                cudaGraphExecDestroy(entry.exec);
+                (void)cudaGraphExecDestroy(entry.exec);
                 entry.exec = nullptr;
             }
         }
@@ -181,7 +209,7 @@ GraphCaptureResult capture_into_cache(GraphCache<Key, Payload, MaxEntries>& cach
             cap_guard.disarm();
             cudaGraph_t discarded = nullptr;
             end_err = cudaStreamEndCapture(stream, &discarded);
-            if (discarded) cudaGraphDestroy(discarded);
+            if (discarded) (void)cudaGraphDestroy(discarded);
             (void)cudaGetLastError();
             return {GraphReplay::fallback,
                     end_err != cudaSuccess ? cudaGetErrorName(end_err) : "capture_error"};

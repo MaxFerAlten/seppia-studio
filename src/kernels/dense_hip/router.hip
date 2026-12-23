@@ -495,13 +495,13 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                  "dense::router: invalid shape");
     SEPPIA_CHECK(args.x_bf16 && args.w_bf16 && args.idx && args.wts,
                  "dense::router: null argument");
-    SEPPIA_CHECK(!args.use_softmax || args.bias == nullptr,
+    SEPPIA_CHECK(!(args.score == RouterScore::softmax) || args.bias == nullptr,
                  "dense::router: softmax routing does not support bias");
 
     SEPPIA_CHECK((args.extra_row_w_bf16 == nullptr) == (args.extra_row_out_bf16 == nullptr),
                  "dense::router: extra_row_w_bf16 and extra_row_out_bf16 must match");
 
-    if (args.use_softmax || args.hidden != k_h || args.experts != k_experts || args.top_k != 8 ||
+    if ((args.score == RouterScore::softmax) || args.hidden != k_h || args.experts != k_experts || args.top_k != 8 ||
         args.bias == nullptr) {
         SEPPIA_CHECK(args.workspace.scratch != nullptr &&
                          args.workspace.scratch_bytes >= router_logits_bytes(args.m, args.experts),
@@ -515,7 +515,7 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             (args.extra_row_w_bf16 == nullptr) ||
             ((reinterpret_cast<std::uintptr_t>(args.extra_row_w_bf16) & 15u) == 0u);
         const bool fused_256_ok =
-            args.use_softmax && args.experts == 256 && args.top_k == 8 && args.hidden == 2048 &&
+            (args.score == RouterScore::softmax) && args.experts == 256 && args.top_k == 8 && args.hidden == 2048 &&
             vec_ok && extra_aligned && args.workspace.counters != nullptr &&
             args.workspace.counter_bytes >= sizeof(uint32_t);
         if (fused_256_ok) {
@@ -571,7 +571,7 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                 ws_logits);
         }
         HIP_CHECK(hipGetLastError());
-        if (args.use_softmax) {
+        if ((args.score == RouterScore::softmax)) {
             router_generic_topk_kernel<true><<<static_cast<unsigned>(args.m), 256, 0, stream>>>(
                 ws_logits, args.bias, args.experts, args.top_k, args.idx, args.wts);
         } else {

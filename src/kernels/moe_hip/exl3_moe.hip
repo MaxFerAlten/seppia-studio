@@ -36,8 +36,6 @@ using exl3::store_f16x4;
 using exl3::store_f32x4;
 using exl3::tile_words;
 
-constexpr int k_exl3_moe_max_m = 16;
-constexpr int k_exl3_moe_max_topk = 16;
 constexpr int k_exl3_moe_max_counters = 2048;
 constexpr int k_exl3_dec_m = 16;
 
@@ -135,9 +133,6 @@ __device__ __forceinline__ float exl3_swiglu(float g, float u) {
     }
 }
 
-constexpr int k_exl3_v2_max_slots = 128;
-constexpr int k_exl3_v2_max_experts = 256;
-
 template <int MaskWords, int ChunkCap>
 __global__ void __launch_bounds__(256)
 exl3_moe_group_rot_k4_kernel(const int32_t* __restrict__ pick, int p_count, int experts,
@@ -153,7 +148,10 @@ exl3_moe_group_rot_k4_kernel(const int32_t* __restrict__ pick, int p_count, int 
         __shared__ int warp_tot[8];
 
 #pragma unroll
-        for (int w = 0; w < MaskWords; ++w) emask[tid][w] = 0u;
+        for (int w = 0; w < MaskWords; ++w) {
+            emask[tid][w] = 0u;
+            emask[tid + 256][w] = 0u;
+        }
         __syncthreads();
 
         if (tid < p_count) {
@@ -168,16 +166,24 @@ exl3_moe_group_rot_k4_kernel(const int32_t* __restrict__ pick, int p_count, int 
         }
         __syncthreads();
 
-        uint32_t words[MaskWords];
-        int cnt = 0;
+        uint32_t words0[MaskWords];
+        uint32_t words1[MaskWords];
+        int cnt0 = 0;
+        int cnt1 = 0;
 #pragma unroll
         for (int w = 0; w < MaskWords; ++w) {
-            const uint32_t mw = (tid < experts) ? emask[tid][w] : 0u;
-            words[w] = mw;
-            cnt += __popc(mw);
+            const uint32_t m0 = (tid < experts) ? emask[tid][w] : 0u;
+            const uint32_t m1 = (tid + 256 < experts) ? emask[tid + 256][w] : 0u;
+            words0[w] = m0;
+            words1[w] = m1;
+            cnt0 += __popc(m0);
+            cnt1 += __popc(m1);
         }
-        const int used_chunks =
-            (ChunkCap == 8) ? ((cnt + 7) >> 3) : ((cnt + k_exl3_dec_m - 1) >> 4);
+        const int used0 =
+            (ChunkCap == 8) ? ((cnt0 + 7) >> 3) : ((cnt0 + k_exl3_dec_m - 1) >> 4);
+        const int used1 =
+            (ChunkCap == 8) ? ((cnt1 + 7) >> 3) : ((cnt1 + k_exl3_dec_m - 1) >> 4);
+        const int used_chunks = used0 + used1;
 
         const int lane = tid & 31;
         const int warp = tid >> 5;
@@ -202,10 +208,9 @@ exl3_moe_group_rot_k4_kernel(const int32_t* __restrict__ pick, int p_count, int 
         }
         __syncthreads();
 
-        if (cnt > 0) {
-            int place = warp_tot[warp] + inc - used_chunks;
+        auto emit_expert = [&](int exp_id, const uint32_t (&words)[MaskWords], int place) {
             int chunk_pos = 0;
-            uids[place] = tid;
+            uids[place] = exp_id;
 #pragma unroll
             for (int w = 0; w < MaskWords; ++w) {
                 uint32_t mw = words[w];
@@ -214,7 +219,7 @@ exl3_moe_group_rot_k4_kernel(const int32_t* __restrict__ pick, int p_count, int 
                     mw &= (mw - 1u);
                     if (chunk_pos == ChunkCap) {
                         ++place;
-                        uids[place] = tid;
+                        uids[place] = exp_id;
                         chunk_pos = 0;
                     }
                     members[place * k_exl3_dec_m + chunk_pos++] = w * 32 + bit;
@@ -223,7 +228,11 @@ exl3_moe_group_rot_k4_kernel(const int32_t* __restrict__ pick, int p_count, int 
             for (; chunk_pos < ChunkCap; ++chunk_pos) {
                 members[place * k_exl3_dec_m + chunk_pos] = -1;
             }
-        }
+        };
+
+        const int base = warp_tot[warp] + inc - used_chunks;
+        if (cnt0 > 0) emit_expert(tid, words0, base);
+        if (cnt1 > 0) emit_expert(tid + 256, words1, base + used0);
         for (int i = tid; i < num_counters; i += 256) counters[i] = 0;
         return;
     }
@@ -1273,6 +1282,47 @@ void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int to
         static_cast<const uint32_t*>(expert.w2), reinterpret_cast<const __half*>(act_xh_f16),
         static_cast<const __half*>(expert.w2_svh), work,
         reinterpret_cast<__hip_bfloat16*>(down_bf16), s.hidden, s.inter);
+    HIP_CHECK(hipGetLastError());
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256)
+exl3_reduce_slots_f32_kernel(const float* __restrict__ slot_partials, int m, int top_k,
+                             int hidden, float* __restrict__ out_f32) {
+    const int vec_cols = hidden >> 2;
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx >= m * vec_cols) return;
+    const int row = idx / vec_cols;
+    const int col4 = idx - row * vec_cols;
+    const auto* src = reinterpret_cast<const float4*>(slot_partials);
+    const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(top_k) *
+                                 static_cast<std::size_t>(vec_cols) +
+                             static_cast<std::size_t>(col4);
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < top_k; ++k) {
+        const float4 v = __ldg(src + base + static_cast<std::size_t>(k) * vec_cols);
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+    reinterpret_cast<float4*>(out_f32)[idx] = sum;
+}
+
+}  // namespace
+
+void exl3_reduce_slots_f32(const float* slot_partials, int m, int top_k, int hidden,
+                           float* out_f32, hipStream_t stream) {
+    SEPPIA_CHECK(m >= 0 && top_k > 0 && hidden > 0 && (hidden % 4) == 0,
+                 "moe::exl3_reduce_slots_f32: invalid shape");
+    if (m == 0) return;
+    SEPPIA_CHECK(slot_partials != nullptr && out_f32 != nullptr,
+                 "moe::exl3_reduce_slots_f32: null pointer");
+    const int total = m * (hidden >> 2);
+    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    exl3_reduce_slots_f32_kernel<<<grid, 256, 0, stream>>>(slot_partials, m, top_k, hidden,
+                                                           out_f32);
     HIP_CHECK(hipGetLastError());
 }
 

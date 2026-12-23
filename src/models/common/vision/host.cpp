@@ -7,7 +7,15 @@
 #include "core/perf.h"
 #include "seppia/vram.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+// The staged-weight upload path only uses H2D copies; the alias keeps the
+// shared cudaMemcpyAsync call sites source-compatible under the HIP backend.
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>

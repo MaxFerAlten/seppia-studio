@@ -1,5 +1,11 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP build: the shared head types live in the HIP mirror; the CUDA
+// declarations below are excluded (they reference CUDA-only kernels).
+#include "kernels/head_hip/head.h"
+#else
+
 #include "core/math.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
@@ -346,3 +352,5 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
                     SlotTreeCommit* out_commits_dev = nullptr);
 
 }  // namespace seppia::kernels::head
+
+#endif  // SEPPIA_HIP_BACKEND

@@ -5,7 +5,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "tier/hip/internal.h"
-#include "tier/host/disk.h"
+#include "tier/disk.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,23 +25,27 @@ class HipDisk final : public Store {
 
     Kind kind() const noexcept override { return inner_->kind(); }
 
-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens) const override {
-        return inner_->find_prefix(prompt, min_tokens);
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                           uint64_t tenant_ns = 0,
+                                           std::span<const ImageDigest> images = {}) const override {
+        return inner_->find_prefix(prompt, min_tokens, tenant_ns, images);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override { return inner_->meta(id); }
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
-                                 Stream stream) override {
+                                 Stream stream, uint64_t protected_id = 0) override {
         const std::size_t total_bytes = validate_spans(src, "HipDisk", "park");
-        std::vector<std::byte> host(total_bytes);
-        if (total_bytes > 0) {
-            perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
+        if (total_bytes == 0) {
+            return inner_->park_bytes(std::move(entry), {}, protected_id);
         }
+        perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
+        std::vector<std::byte> host(total_bytes);
         copy_spans_d2h(host.data(), src, stream);
-        if (total_bytes > 0) hip::sync_download(stream);
-        return inner_->park_bytes(std::move(entry), host);
+        hip::sync_download(stream);
+        return inner_->park_bytes(std::move(entry),
+                                  std::span<const std::byte>(host.data(), total_bytes),
+                                  protected_id);
     }
 
     bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) override {
@@ -50,6 +54,9 @@ class HipDisk final : public Store {
         if (!m) return false;
         if (dst_bytes != m->payload_bytes) {
             throw std::invalid_argument("tier::HipDisk::restore: dst bytes mismatch payload_bytes");
+        }
+        if (dst_bytes == 0) {
+            return inner_->restore_bytes(id, {});
         }
 
         std::vector<std::byte> host(dst_bytes);
@@ -63,8 +70,9 @@ class HipDisk final : public Store {
         return true;
     }
 
-    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
-        return inner_->park_bytes(std::move(entry), blob);
+    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                       uint64_t protected_id = 0) override {
+        return inner_->park_bytes(std::move(entry), blob, protected_id);
     }
 
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
@@ -72,8 +80,12 @@ class HipDisk final : public Store {
     }
 
     void remove(uint64_t id) override { inner_->remove(id); }
-    void clear() override { inner_->clear(); }
+    void clear(TierMask mask = TierMask::all) override { inner_->clear(mask); }
     Stats stats() const override { return inner_->stats(); }
+    std::vector<std::shared_ptr<const Meta>> list_entries() const override {
+        return inner_->list_entries();
+    }
+    std::size_t flush_to_disk() override { return inner_->flush_to_disk(); }
 
   private:
     std::unique_ptr<Store> inner_;

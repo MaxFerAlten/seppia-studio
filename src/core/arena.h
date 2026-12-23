@@ -1,5 +1,14 @@
 #pragma once
 
+#ifdef SEPPIA_HIP_BACKEND
+
+#include "core/hip/arena.h"
+namespace seppia {
+namespace cuda = hip;
+}
+
+#else
+
 #include "core/layout.h"
 
 #include <cstddef>
@@ -32,3 +41,5 @@ class Arena {
 };
 
 }  // namespace seppia::cuda
+
+#endif

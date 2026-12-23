@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <optional>
 #include <stdexcept>
 
@@ -31,6 +32,23 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
 Arch read_arch(const std::filesystem::path& path) {
     const gguf::File file(path);
     return parse(file);
+}
+
+std::string read_model_id(const std::filesystem::path& path) {
+    const gguf::File file(path);
+    std::string id;
+    if (const auto name = file.kv_string("general.name")) {
+        for (const char ch : *name) {
+            const auto u = static_cast<unsigned char>(ch);
+            if (std::isalnum(u) != 0 || ch == '.') {
+                id.push_back(static_cast<char>(std::tolower(u)));
+            } else if (!id.empty() && id.back() != '-') {
+                id.push_back('-');
+            }
+        }
+        while (!id.empty() && id.back() == '-') id.pop_back();
+    }
+    return id.empty() ? std::string(k_arch_name) : id;
 }
 
 struct Carver {
@@ -75,6 +93,7 @@ Mistral5Runtime::Mistral5Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model),
       arch_(read_arch(cfg.model_path)),
+      model_id_(read_model_id(cfg.model_path)),
       edit_plan_(std::move(edit_plan)),
       stream_(hip::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
@@ -147,20 +166,12 @@ void Mistral5Runtime::allocate_state(int ctx_tokens) {
 
     const std::size_t logits_bytes = static_cast<std::size_t>(a.vocab) * sizeof(float);
     const std::size_t hidden_bytes = static_cast<std::size_t>(k_max_verify_tokens) * a.hidden * sizeof(float);
-    Carver ck;
-    const std::size_t ck_gdp = ck.take(st.gdp_bytes);
-    const std::size_t ck_logits = ck.take(logits_bytes);
-    const std::size_t ck_hidden = ck.take(hidden_bytes);
-    st.checkpoint_arena.resize(ck.offset);
-    st.ckpt_gdp = st.checkpoint_arena.at(ck_gdp);
-    st.ckpt_logits = reinterpret_cast<float*>(st.checkpoint_arena.at(ck_logits));
-    st.ckpt_hidden = reinterpret_cast<float*>(st.checkpoint_arena.at(ck_hidden));
 
     const kernels::head::WorkspaceBytes hb = nn::Sampler::workspace_bytes(k_max_verify_tokens);
     const int bm_words = kernels::head::bitmask_words(a.vocab);
     const int bm_stride = kernels::head::bitmask_stride_words(a.vocab);
     Carver io;
-    const std::size_t o_tokens = io.take(static_cast<std::size_t>(k_prefill_chunk_tokens) * sizeof(int32_t));
+    const std::size_t o_tokens = io.take(static_cast<std::size_t>(k_prefill_chunk_tokens + 1) * sizeof(int32_t));
     const std::size_t o_pos = io.take(sizeof(int32_t));
     const std::size_t o_mtp_pos = io.take(sizeof(int32_t));
     const std::size_t o_logits = io.take(logits_bytes * k_max_verify_tokens);
@@ -189,7 +200,7 @@ void Mistral5Runtime::allocate_state(int ctx_tokens) {
     st.bitmask_stride_words = bm_stride;
 
     Carver host;
-    const std::size_t h_tokens = host.take(static_cast<std::size_t>(k_prefill_chunk_tokens) * sizeof(int32_t));
+    const std::size_t h_tokens = host.take(static_cast<std::size_t>(k_prefill_chunk_tokens + 1) * sizeof(int32_t));
     const std::size_t h_pos = host.take(2 * sizeof(int32_t));
     const std::size_t h_out = host.take(k_host_out_tokens * sizeof(int32_t));
     const std::size_t h_bitmask = host.take(static_cast<std::size_t>(bm_stride) * k_max_verify_tokens * sizeof(uint32_t));
@@ -222,8 +233,22 @@ void Mistral5Runtime::allocate_scratch() {
     st.decode = carve_scratch(dc, k_max_verify_tokens, false);
 }
 
-void Mistral5Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
-    const int target = std::max(16, fitted_ctx_tokens);
+BatchSpec Mistral5Runtime::batch_spec() const noexcept {
+    BatchSpec s{};
+    s.page_tokens = k_page_tokens;
+    s.min_prefix_align_tokens = k_page_tokens;
+    s.max_slots = 1;
+    s.recommended_max_slots = 1;
+    const int pages = state_ ? state_->max_ctx / k_page_tokens : 0;
+    s.max_kv_pages = pages;
+    s.mapped_kv_pages = pages;
+    s.checkpoint_slots = 0;
+    return s;
+}
+
+void Mistral5Runtime::init_batch_pool(const PoolConfig& cfg) {
+    SEPPIA_CHECK(cfg.max_slots >= 1, "mistral5::init_batch_pool: batch pool requires at least one slot");
+    const int target = std::max(16, std::max(1, cfg.reserved_kv_pages) * k_page_tokens);
     if (target != state_->max_ctx) allocate_state(target);
     log::info("mistral5: " + std::to_string(arch_.blocks) + " blocks (" + std::to_string(arch_.num_gdp) +
               " GDP, " + std::to_string(arch_.num_attn) + " DSA attention), ctx " + std::to_string(target) +
@@ -236,10 +261,102 @@ void Mistral5Runtime::reset_state() {
     HIP_CHECK(hipMemsetAsync(st.gdp.empty() ? nullptr : st.gdp.front().state, 0, st.gdp_bytes, stream_.get()));
     st.cur_pos = 0;
     st.mtp_pos = 0;
-    st.ckpt_pos = 0;
-    st.ckpt_mtp_pos = 0;
     st.hidden_valid = false;
     hip::sync_setup(stream_.get());
+}
+
+void Mistral5Runtime::reset_slot(int32_t slot_id) {
+    if (slot_id != 0) return;
+    reset_state();
+    slot_modifier_ = LogitModifier{};
+}
+
+void Mistral5Runtime::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                                         std::span<const int32_t> history_tokens) {
+    if (slot_id != 0) return;
+    slot_modifier_ = LogitModifier{};
+    slot_modifier_.begin(state_->penalty_buf, sampling, history_tokens, stream_.get());
+}
+
+SlotSampleResult Mistral5Runtime::sample_slot_row(const float* logits_dev, const SlotSampling& sampling,
+                                                  const uint32_t* bitmask_host, int bitmask_stride_words) {
+    State& st = *state_;
+    const Stream s = stream_.get();
+    SlotSampleResult out{};
+    int32_t tok = sampling.forced_token_id;
+    if (tok < 0) {
+        float* scratch = st.dev_mtp_logits;
+        const float* x = logits_dev;
+        if (sampling.has_modifiers && slot_modifier_.is_active()) {
+            x = slot_modifier_.apply(x, scratch, nullptr, 1, arch_.vocab, s);
+        }
+        if (sampling.has_bitmask && bitmask_host != nullptr && st.bitmask_words > 0) {
+            SEPPIA_CHECK(bitmask_stride_words == st.bitmask_stride_words,
+                         "mistral5::sample_slot_row: bitmask stride mismatch");
+            if (x != scratch) {
+                HIP_CHECK(hipMemcpyAsync(scratch, x, static_cast<std::size_t>(arch_.vocab) * sizeof(float),
+                                         hipMemcpyDeviceToDevice, s));
+            }
+            hip::sync_setup(s);
+            std::copy_n(bitmask_host, st.bitmask_stride_words, st.host_bitmask);
+            HIP_CHECK(hipMemcpyAsync(st.dev_bitmask, st.host_bitmask,
+                                     static_cast<std::size_t>(st.bitmask_stride_words) * sizeof(uint32_t),
+                                     hipMemcpyHostToDevice, s));
+            kernels::head::apply_bitmask(scratch, st.dev_bitmask, 1, arch_.vocab, arch_.vocab,
+                                         st.bitmask_stride_words, s);
+            x = scratch;
+        }
+        const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes, st.head_counters,
+                                           st.head_counter_bytes};
+        const nn::Sampler sampler{sampling.params};
+        kernels::head::SamplerRng rng{sampling.rng_seed, sampling.rng_counter};
+        nn::Ctx c = nn::Ctx::over(st.decode_arena.data(), st.decode_arena.capacity_bytes(), s);
+        if (sampler.params.temperature <= 0.0f) {
+            sampler.argmax(c, {x, 1, arch_.vocab}, st.dev_argmax, arch_.vocab, hws);
+        } else {
+            sampler.sample(c, {x, 1, arch_.vocab}, rng, st.dev_argmax, arch_.vocab, hws);
+        }
+        HIP_CHECK(hipMemcpyAsync(st.host_out_tokens, st.dev_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, s));
+        hip::sync_download(s);
+        tok = st.host_out_tokens[0];
+    }
+    if (tok < 0 || tok >= arch_.vocab) {
+        out.error = SlotError::invalid_logits;
+        return out;
+    }
+    if (slot_modifier_.is_active()) slot_modifier_.commit(std::span<const int32_t>(&tok, 1), s);
+    out.token_id = tok;
+    return out;
+}
+
+SlotSampleResult Mistral5Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                                     const uint32_t* bitmask_host, int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id == 0 && state_->hidden_valid, "mistral5::sample_slot_logits: invalid slot or no logits");
+    return sample_slot_row(state_->dev_logits, sampling, bitmask_host, bitmask_stride_words);
+}
+
+BatchResult Mistral5Runtime::step_batch(const BatchRequest& req) {
+    SEPPIA_CHECK(req.active_slots == 1 && !req.slots.empty() && !req.sampling.empty() &&
+                     req.slots[0].slot_id == 0 && !req.is_spec_verify() && req.slots[0].draft_tokens == 0,
+                 "mistral5::step_batch: only one plain decode row on slot 0 is supported");
+    const SlotInput& s0 = req.slots[0];
+    State& st = *state_;
+    SEPPIA_CHECK(s0.seq_tokens == st.cur_pos && s0.seq_tokens < st.max_ctx,
+                 "mistral5::step_batch: slot position does not match state");
+    set_inputs(std::span<const int32_t>(&s0.token_id, 1), s0.seq_tokens);
+    const float* logits = run_decode(1, req.allow_graph, false);
+    st.cur_pos = s0.seq_tokens + 1;
+    const SlotSampleResult r = sample_slot_row(logits, req.sampling[0], req.bitmasks_host, req.bitmask_stride_words);
+    batch_tokens_[0] = r.token_id;
+    batch_accepted_[0] = r.error == SlotError::none ? 1 : 0;
+    batch_errors_[0] = r.error;
+    BatchResult out{};
+    out.sampled_tokens = batch_tokens_;
+    out.slot_accepted_tokens = batch_accepted_;
+    out.slot_errors = batch_errors_;
+    out.logits_dev = logits;
+    out.logits_row_stride_elems = arch_.vocab;
+    return out;
 }
 
 draft::SharedWeights Mistral5Runtime::shared_drafter_weights() const noexcept {
@@ -326,19 +443,27 @@ PrefillResult Mistral5Runtime::prefill(const PrefillRequest& req, draft::Drafter
     const int total = static_cast<int>(req.tokens.size());
     SEPPIA_CHECK(req.start_pos + total <= st.max_ctx, "mistral5::prefill: prompt exceeds context");
     PrefillResult out{};
+    const bool feed_mtp = drafter_ != nullptr && weights_->mtp.present;
     for (int done = 0; done < total;) {
         if (req.cancel.is_requested()) {
             out.cancelled = true;
             return out;
         }
         const int n = std::min(k_prefill_chunk_tokens, total - done);
+        const bool last = done + n == total;
+        const int staged = last ? n : n + 1;
         hip::sync_setup(stream_.get());
-        std::copy_n(req.tokens.begin() + done, n, st.host_tokens);
-        HIP_CHECK(hipMemcpyAsync(st.dev_tokens, st.host_tokens, static_cast<std::size_t>(n) * sizeof(int32_t),
+        std::copy_n(req.tokens.begin() + done, staged, st.host_tokens);
+        HIP_CHECK(hipMemcpyAsync(st.dev_tokens, st.host_tokens, static_cast<std::size_t>(staged) * sizeof(int32_t),
                                  hipMemcpyHostToDevice, stream_.get()));
         const Pass p{&st.prefill, n, st.cur_pos, nullptr, false};
         run_blocks(p);
-        if (done + n == total) run_head(p, 1, st.dev_logits);
+        if (last) run_head(p, 1, st.dev_logits);
+        const int mtp_rows = last ? n - 1 : n;
+        if (feed_mtp && mtp_rows > 0 && st.mtp_pos == st.cur_pos) {
+            feed_mtp_prompt(p, mtp_rows);
+            st.mtp_pos += mtp_rows;
+        }
         st.cur_pos += n;
         done += n;
         out.processed_tokens = done;
@@ -433,7 +558,8 @@ SpecStats Mistral5Runtime::run_spec_decode(const float* first_logits_dev, int st
                                            const Sampling& sampling, std::span<const int32_t> stop_ids,
                                            draft::Drafter&,
                                            const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                           CancelToken cancel, std::span<const int32_t> prompt_ids) {
+                                           CancelToken cancel, std::span<const int32_t> prompt_ids,
+                                           const SpecRoundHook* hook) {
     State& st = *state_;
     if (!sampling.forced.empty() || !weights_->mtp.present || !st.hidden_valid) {
         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids, on_tokens,
@@ -499,6 +625,10 @@ SpecStats Mistral5Runtime::run_spec_decode(const float* first_logits_dev, int st
             break;
         }
         const int pos = st.cur_pos;
+        if (hook != nullptr && hook->before_round && !hook->before_round(pos, k_max_verify_tokens)) {
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
         if (pos + 2 > st.max_ctx || stats.generated_tokens + 1 >= max_new_tokens) {
             if (pos >= st.max_ctx) {
                 stats.finish = FinishReason::ctx_limit;
@@ -534,93 +664,28 @@ SpecStats Mistral5Runtime::run_spec_decode(const float* first_logits_dev, int st
             if (!emit(draft)) break;
             pending = sample_host(row1, sampler, rng, hws, modifier, constraint);
             h_row = 1;
+            const std::array<int32_t, 2> round_committed{draft, pending};
             if (!emit(pending)) break;
+            if (hook != nullptr && hook->after_round && !hook->after_round(st.cur_pos, round_committed)) {
+                stats.drafter_synced = false;
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
         } else {
             swap_snapshots();
             st.cur_pos = pos + 1;
             h_row = 0;
             pending = target;
             if (!emit(pending)) break;
+            if (hook != nullptr && hook->after_round &&
+                !hook->after_round(st.cur_pos, std::span<const int32_t>(&pending, 1))) {
+                stats.drafter_synced = false;
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
         }
     }
     return stats;
-}
-
-std::size_t Mistral5Runtime::checkpoint_bytes() const noexcept { return state_->checkpoint_arena.capacity_bytes(); }
-
-std::size_t Mistral5Runtime::full_rows_bytes(int tokens) const noexcept {
-    const Arch& a = arch_;
-    const std::size_t per_row = static_cast<std::size_t>(a.kv_dim()) * 2 * sizeof(__nv_bfloat16) +
-                                static_cast<std::size_t>(a.dsa_dim) * sizeof(float);
-    const int caches = a.num_attn + (weights_->mtp.present ? 1 : 0);
-    return per_row * static_cast<std::size_t>(caches) * static_cast<std::size_t>(std::max(0, tokens));
-}
-
-void Mistral5Runtime::save_device_checkpoint() {
-    State& st = *state_;
-    const Stream s = stream_.get();
-    if (!st.gdp.empty()) {
-        HIP_CHECK(hipMemcpyAsync(st.ckpt_gdp, st.gdp.front().state, st.gdp_bytes, hipMemcpyDeviceToDevice, s));
-    }
-    HIP_CHECK(hipMemcpyAsync(st.ckpt_logits, st.dev_logits, static_cast<std::size_t>(arch_.vocab) * sizeof(float),
-                             hipMemcpyDeviceToDevice, s));
-    HIP_CHECK(hipMemcpyAsync(st.ckpt_hidden, st.dev_hidden, static_cast<std::size_t>(arch_.hidden) * sizeof(float),
-                             hipMemcpyDeviceToDevice, s));
-    st.ckpt_pos = st.cur_pos;
-    st.ckpt_mtp_pos = st.mtp_pos;
-}
-
-void Mistral5Runtime::restore_device_checkpoint() {
-    State& st = *state_;
-    const Stream s = stream_.get();
-    if (!st.gdp.empty()) {
-        HIP_CHECK(hipMemcpyAsync(st.gdp.front().state, st.ckpt_gdp, st.gdp_bytes, hipMemcpyDeviceToDevice, s));
-    }
-    HIP_CHECK(hipMemcpyAsync(st.dev_hidden, st.ckpt_hidden, static_cast<std::size_t>(arch_.hidden) * sizeof(float),
-                             hipMemcpyDeviceToDevice, s));
-    st.cur_pos = st.ckpt_pos;
-    st.mtp_pos = st.ckpt_mtp_pos;
-    st.hidden_valid = st.cur_pos > 0;
-}
-
-std::vector<int32_t> Mistral5Runtime::checkpoint_metadata() const {
-    return {state_->ckpt_mtp_pos, state_->ckpt_pos};
-}
-
-bool Mistral5Runtime::can_adopt_device_checkpoint(std::span<const int32_t> metadata,
-                                                  std::span<const int32_t> tokens) const {
-    return metadata.size() == 2 && metadata[1] == static_cast<int32_t>(tokens.size()) && metadata[0] >= 0 &&
-           metadata[0] <= metadata[1] && metadata[1] <= state_->max_ctx;
-}
-
-bool Mistral5Runtime::adopt_device_checkpoint(std::span<const int32_t> metadata, std::span<const int32_t> tokens) {
-    if (!can_adopt_device_checkpoint(metadata, tokens)) return false;
-    state_->ckpt_mtp_pos = metadata[0];
-    state_->ckpt_pos = metadata[1];
-    return true;
-}
-
-std::vector<ConstDeviceSpan> Mistral5Runtime::park_read_spans(int tokens) const {
-    std::vector<ConstDeviceSpan> out;
-    for (DeviceSpan sp : const_cast<Mistral5Runtime*>(this)->park_write_spans(tokens)) out.emplace_back(sp);
-    return out;
-}
-
-std::vector<DeviceSpan> Mistral5Runtime::park_write_spans(int tokens) {
-    const Arch& a = arch_;
-    State& st = *state_;
-    const auto rows = static_cast<std::size_t>(std::max(0, tokens));
-    std::vector<DeviceSpan> out;
-    out.emplace_back(st.checkpoint_arena.data(), st.checkpoint_arena.capacity_bytes());
-    if (rows == 0) return out;
-    auto add_cache = [&](const AttnCache& c) {
-        out.emplace_back(c.k, rows * a.kv_dim() * sizeof(__nv_bfloat16));
-        out.emplace_back(c.v, rows * a.kv_dim() * sizeof(__nv_bfloat16));
-        out.emplace_back(c.idx_k, rows * a.dsa_dim * sizeof(float));
-    };
-    for (const AttnCache& c : st.attn) add_cache(c);
-    if (weights_->mtp.present) add_cache(st.mtp_cache);
-    return out;
 }
 
 void Mistral5Runtime::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {

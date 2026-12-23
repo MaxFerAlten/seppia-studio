@@ -4,7 +4,13 @@
 #include "seppia/draft.h"
 #include "seppia/types.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>

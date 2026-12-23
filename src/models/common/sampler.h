@@ -5,13 +5,19 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/memory.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
 #include "models/common/batch.h"
 #include "models/common/head_policy.h"
 #include "seppia/engine.h"
 #include "seppia/types.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

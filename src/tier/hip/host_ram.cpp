@@ -50,12 +50,13 @@ class HostRam final : public Store {
         return spill_tier_ ? Kind::host_and_disk : Kind::host_ram;
     }
 
-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens) const override {
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                            uint64_t tenant_ns = 0,
+                                            std::span<const ImageDigest> images = {}) const override {
         std::lock_guard lock(mu_);
-        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens);
+        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens, tenant_ns, images);
         if (spill_tier_) {
-            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens)) {
+            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, tenant_ns, images)) {
                 disk->id = wrap_spill_id(disk->id);
                 if (!best || disk->matched_tokens > best->matched_tokens) {
                     best = disk;
@@ -79,22 +80,24 @@ class HostRam final : public Store {
     }
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
-                                 Stream stream) override {
+                                 Stream stream, uint64_t protected_id = 0) override {
         const std::size_t total_bytes = validate_spans(src, "HostRam", "park");
         std::lock_guard lock(mu_);
 
+        const uint64_t host_protected = is_spill_id(protected_id) ? 0 : protected_id;
+        const uint64_t disk_protected = is_spill_id(protected_id) ? unwrap_spill_id(protected_id) : 0;
         std::vector<SlabEvicted> evicted;
-        auto alloc = slab_.alloc(entry, total_bytes, &evicted);
+        auto alloc = slab_.alloc(entry, total_bytes, &evicted, host_protected);
         if (!alloc) {
             if (spill_tier_) {
-                if (auto disk_id = spill_tier_->park(std::move(entry), src, stream)) {
+                if (auto disk_id = spill_tier_->park(std::move(entry), src, stream, disk_protected)) {
                     return wrap_spill_id(*disk_id);
                 }
             }
             return std::nullopt;
         }
 
-        drain_and_spill_locked(evicted);
+        drain_and_spill_locked(evicted, disk_protected);
         copy_spans_d2h(pinned_.data() + alloc->offset_bytes, src, stream);
 
         hip::Event ev = hip::Event::create(hipEventDisableTiming);
@@ -133,19 +136,23 @@ class HostRam final : public Store {
         return true;
     }
 
-    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
+    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                       uint64_t protected_id = 0) override {
         std::lock_guard lock(mu_);
+        const uint64_t host_protected = is_spill_id(protected_id) ? 0 : protected_id;
+        const uint64_t disk_protected = is_spill_id(protected_id) ? unwrap_spill_id(protected_id) : 0;
         std::vector<SlabEvicted> evicted;
-        auto alloc = slab_.alloc(entry, blob.size(), &evicted);
+        auto alloc = slab_.alloc(entry, blob.size(), &evicted, host_protected);
         if (!alloc) {
             if (spill_tier_) {
-                if (auto disk_id = spill_tier_->park_bytes(std::move(entry), blob)) {
+                if (auto disk_id =
+                        spill_tier_->park_bytes(std::move(entry), blob, disk_protected)) {
                     return wrap_spill_id(*disk_id);
                 }
             }
             return std::nullopt;
         }
-        drain_and_spill_locked(evicted);
+        drain_and_spill_locked(evicted, disk_protected);
         if (!blob.empty()) {
             std::memcpy(pinned_.data() + alloc->offset_bytes, blob.data(), blob.size());
         }
@@ -187,12 +194,14 @@ class HostRam final : public Store {
         (void)slab_.free(id);
     }
 
-    void clear() override {
+    void clear(TierMask mask = TierMask::all) override {
         std::lock_guard lock(mu_);
-        for (auto& [id, ev] : events_) ev.sync();
-        events_.clear();
-        (void)slab_.clear();
-        if (spill_tier_) spill_tier_->clear();
+        if (has_tier(mask, TierMask::l2_ram)) {
+            for (auto& [id, ev] : events_) ev.sync();
+            events_.clear();
+            (void)slab_.clear();
+        }
+        if (spill_tier_ && has_tier(mask, TierMask::l3_disk)) spill_tier_->clear(mask);
     }
 
     Stats stats() const override {
@@ -204,7 +213,8 @@ class HostRam final : public Store {
     }
 
   private:
-    void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted) {
+    void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted,
+                                uint64_t disk_protected = 0) {
         for (const SlabEvicted& ev : evicted) {
             if (auto it = events_.find(ev.id); it != events_.end()) {
                 it->second.sync();
@@ -215,7 +225,7 @@ class HostRam final : public Store {
                 if (spill_tier_ && ev.meta) {
                     const std::span<const std::byte> slice(pinned_.data() + ev.offset_bytes,
                                                            ev.payload_bytes);
-                    (void)spill_tier_->park_bytes(ev.meta->entry, slice);
+                    (void)spill_tier_->park_bytes(ev.meta->entry, slice, disk_protected);
                 }
             }
         }

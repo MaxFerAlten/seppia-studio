@@ -24,7 +24,16 @@
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaStream_t hipStream_t
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

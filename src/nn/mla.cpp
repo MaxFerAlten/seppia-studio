@@ -1,3 +1,7 @@
+// HIP backend: no mla_hip kernel mirror yet (deepseek/dspark is outside the
+// HIP closure per docs/HIP.md); the whole TU is empty under SEPPIA_HIP_BACKEND.
+#ifndef SEPPIA_HIP_BACKEND
+
 #include "nn/mla.h"
 
 #include "core/check.h"
@@ -447,3 +451,5 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
 }
 
 }  // namespace seppia::nn
+
+#endif  // SEPPIA_HIP_BACKEND

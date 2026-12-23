@@ -272,6 +272,9 @@ class ModelRuntime {
     }
     virtual bool supports_logprobs() const noexcept { return false; }
     virtual bool supports_paged_solo_spec() const noexcept { return false; }
+    // When false, the engine must never hand this runtime a prefill with start_pos > 0:
+    // the runtime cannot restore its full state (e.g. recurrent mixer state) from KV pages.
+    virtual bool supports_prefix_reuse() const noexcept { return true; }
 
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
                                       int max_new_tokens, const Sampling& sampling,

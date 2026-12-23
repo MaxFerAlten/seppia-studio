@@ -49,10 +49,15 @@ constexpr int k_fused_topk_nw = k_fused_topk_nt / 32;
 constexpr int k_fused_max_parts = 16;
 constexpr int k_fused_part_min_blocks = 16384;
 constexpr std::size_t k_fused_done_bytes = 128;
+// HIP: the fused top-k kernel stages candidates in shared memory sized by
+// k_fused_topk_nt, so the selectable-block cap stays at 512; the CUDA backend
+// reaches k_qsa_max_top_blocks (2048) with a different staging scheme.
+// Requests above the cap fail loud in qsa_index_select.
+constexpr int k_qsa_fused_max_top_blocks = k_fused_topk_nt;
 constexpr std::size_t k_fused_aux_bytes_per_row =
-    static_cast<std::size_t>(k_fused_max_parts) * k_qsa_max_top_blocks * sizeof(uint64_t);
+    static_cast<std::size_t>(k_fused_max_parts) * k_qsa_fused_max_top_blocks * sizeof(uint64_t);
 
-static_assert(k_qsa_max_top_blocks <= k_fused_topk_nt);
+static_assert(k_qsa_fused_max_top_blocks <= k_fused_topk_nt);
 static_assert(k_fused_topk_nw >= 10);
 static_assert(k_topk_hist_bins % k_fused_topk_nt == 0);
 static_assert(static_cast<std::size_t>(k_topk_multi_max_m) * sizeof(uint32_t) <=
@@ -1373,7 +1378,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
                              int32_t* __restrict__ selected_blocks,
                              int32_t* __restrict__ selected_counts) {
     __shared__ uint32_t hist[k_topk_hist_bins];
-    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
+    __shared__ uint64_t top_items[k_qsa_fused_max_top_blocks];
     __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
     __shared__ uint32_t warp_buf[k_fused_topk_nw];
     __shared__ uint32_t meta[8];
@@ -1627,7 +1632,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     SEPPIA_CHECK(args.compress_ratio >= 1 && args.budget_tokens >= args.compress_ratio,
                  "qsa_index_select: invalid compress_ratio or budget_tokens");
     const int top_blocks = args.budget_tokens / args.compress_ratio;
-    SEPPIA_CHECK(top_blocks >= 1 && top_blocks <= k_qsa_max_top_blocks,
+    SEPPIA_CHECK(top_blocks >= 1 && top_blocks <= k_qsa_fused_max_top_blocks,
                  "qsa_index_select: top_blocks exceeds limit");
     SEPPIA_CHECK(args.q_idx != nullptr && args.k_pool_fp8 != nullptr &&
                      args.selected_blocks != nullptr,

@@ -4,7 +4,17 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaGetLastError hipGetLastError
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemGetInfo hipMemGetInfo
+#define cudaSuccess hipSuccess
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

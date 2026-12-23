@@ -15,9 +15,24 @@
 #include <type_traits>
 #include <vector>
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP: the inert VmmReservoir placeholder lives in seppia::hip (core/vmm.h).
+// The seppia::cuda alias (same declaration core/heap.h et al. make) is
+// re-established here so this header stays self-sufficient in TUs that do not
+// include a core header first (e.g. unported.hip). Identical alias
+// redeclarations in the same scope are well-formed, so TUs that already see
+// the alias from a core header are unaffected.
+namespace seppia::hip {
+class VmmReservoir;
+}
+namespace seppia {
+namespace cuda = hip;
+}
+#else
 namespace seppia::cuda {
 class VmmReservoir;
 }
+#endif
 
 namespace seppia::models {
 

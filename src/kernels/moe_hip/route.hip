@@ -472,7 +472,9 @@ combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restric
 }  // namespace
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, hipStream_t stream, const Shape& shape, bool use_softmax) {
+          int32_t* counts, hipStream_t stream, const Shape& shape, RouterScore score,
+          float routed_scaling_factor, const float* bias_alt_f32, const uint8_t* alt_bias_mask,
+          const int32_t* active_rows_dev) {
     SEPPIA_CHECK(tokens >= 0, "moe::topk: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.experts > 0 && shape.experts <= common::k_max_generic_topk_experts &&
@@ -481,18 +483,28 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
                  "moe::topk: invalid shape");
     SEPPIA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr,
                  "moe::topk: null pointer");
-    SEPPIA_CHECK(!use_softmax || bias_f32 == nullptr,
+    SEPPIA_CHECK(score != RouterScore::softmax || (bias_f32 == nullptr && bias_alt_f32 == nullptr),
                  "moe::topk: softmax routing does not support bias");
+    // HIP: only the sigmoid and softmax score ports are ported.
+    SEPPIA_CHECK(score == RouterScore::sigmoid || score == RouterScore::softmax,
+                 "moe::topk: router score ports other than sigmoid/softmax are not ported to "
+                 "the HIP backend");
+    SEPPIA_CHECK(routed_scaling_factor == 1.0f,
+                 "moe::topk: routed_scaling_factor != 1.0 is not ported to the HIP backend");
+    SEPPIA_CHECK(bias_alt_f32 == nullptr && alt_bias_mask == nullptr && active_rows_dev == nullptr,
+                 "moe::topk: bias_alt/alt_bias_mask/active_rows_dev are not ported to the HIP "
+                 "backend");
     if (counts != nullptr) {
         HIP_CHECK(hipMemsetAsync(
             counts, 0, static_cast<std::size_t>(shape.experts) * sizeof(int32_t), stream));
     }
-    if (!use_softmax && shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr) {
+    if (score == RouterScore::sigmoid && shape.experts == k_experts && shape.top_k == k_topk &&
+        bias_f32 != nullptr) {
         topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, idx, wts, counts);
-    } else if (use_softmax) {
+    } else if (score == RouterScore::softmax) {
         topk_generic_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-            logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);
+            logits_f32, nullptr, tokens, shape.experts, shape.top_k, idx, wts, counts);
     } else {
         topk_generic_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);

@@ -2,11 +2,22 @@
 
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#include "seppia/bf16.h"
+#include "seppia/types.h"
+// Shared hybrid-op declarations carry cudaStream_t parameters; the alias keeps
+// them source-compatible under the HIP backend (same seam pattern as graph.h).
+#define cudaStream_t hipStream_t
+#else
 #include "kernels/head/head.h"
+#endif
 #include "seppia/kv.h"
 
+#ifndef SEPPIA_HIP_BACKEND
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>

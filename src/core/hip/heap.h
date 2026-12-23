@@ -26,9 +26,15 @@ class Heap {
     void* reserve_slice(std::size_t bytes, std::size_t align_bytes = 256);
 
     void* base() const noexcept { return reinterpret_cast<void*>(base_); }
+    std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
     std::size_t mapped_bytes() const noexcept { return mapped_bytes_; }
     std::size_t used_bytes() const noexcept { return used_bytes_; }
     std::size_t granularity_bytes() const noexcept { return granularity_bytes_; }
+
+    // The HIP heap has no CUDA-style fallback slab path (VMM maps or the
+    // allocation fails); shared elastic-KV callers gate on this, so it is
+    // always false here.
+    bool is_fallback() const noexcept { return false; }
 
   private:
     void ensure_reserved();

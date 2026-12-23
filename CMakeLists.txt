@@ -529,8 +529,17 @@ if(SEPPIA_ENABLE_HIP)
   seppia_library(seppia_core_hip src/core/hip)
   seppia_link(seppia_core_hip PUBLIC seppia_core_host hip::device)
   target_compile_definitions(seppia_core_hip PRIVATE SEPPIA_HIP_PRESET="${SEPPIA_HIP_PRESET}")
+  # Same seam define as the other HIP targets: core/dma_batch.h resolves the
+  # DmaBatch/segment helpers into seppia::hip (not seppia::cuda) under this
+  # macro, so hip/dma_batch.hip mangles identically to the model-layer
+  # cuda:: call sites (which alias cuda -> hip via core/cuda_check.h).
+  target_compile_definitions(seppia_core_hip PUBLIC SEPPIA_HIP_BACKEND=1)
   seppia_library(seppia_gpu_hip src/gpu/hip)
   seppia_link(seppia_gpu_hip PUBLIC seppia_gpu_host seppia_core_hip hip::device)
+  # Same seam define as the other HIP targets: seppia/types.h maps seppia::Stream
+  # to hipStream_t here so gpu/hip TUs (vram.hip facts/snapshot queries) mangle
+  # identically to the engine closure instead of CUstream_st*.
+  target_compile_definitions(seppia_gpu_hip PUBLIC SEPPIA_HIP_BACKEND=1)
   seppia_library(seppia_kernels_blas_hip src/kernels/blas_hip)
   # roc::hipblaslt mirrors the CUDA block's CUDA::cublasLt on seppia_kernels_blas:
   # blas.hip run_gemm calls the hipBLASLt API (symbols stay undefined in the
@@ -628,8 +637,23 @@ if(SEPPIA_ENABLE_HIP)
   seppia_static_library(seppia_models_common_hip
     src/models/common/vision/host.cpp
     src/models/common/dflash2_topk_hip.hip
+    src/models/common/elastic_vmm.cpp
+    src/models/common/unported.hip
+    # Chunked weight-upload staging (shared source, dense.h HIP-seamed):
+    # qwen4 load.cpp reaches upload_{repack_s8tc,split_q8_0}_chunked.
+    src/models/common/stage.cpp
+    # Sampler + bitmask helpers (shared source, HIP-seamed at the top of the
+    # TU): the qwen4 model closure references Sampler::* and
+    # apply_{single,batch}_bitmask, which only the CUDA seppia_models_common
+    # used to carry. kernels/head_hip provides the kernels::head::* launchers
+    # the Sampler calls.
+    src/models/common/sampler.cpp
   )
-  seppia_link(seppia_models_common_hip PUBLIC seppia_core_hip seppia_models_common_host)
+  seppia_link(seppia_models_common_hip PUBLIC
+    seppia_core_hip
+    seppia_models_common_host
+    seppia_kernels_head_hip
+  )
   target_compile_definitions(seppia_models_common_hip PUBLIC SEPPIA_HIP_BACKEND=1)
 
   # P3.2d: tier HIP mirror (KV parking). Port of tier/cuda (make.cpp /
@@ -664,6 +688,10 @@ if(SEPPIA_ENABLE_HIP)
     src/models/qwen4/mtp/load.cpp
     src/models/qwen4/mtp/slots.cpp
     src/models/qwen4/qwen4_kernels.hip
+    # Fail-loud link stubs for the unported HC-fp8/PLE/QSA-slot kernel
+    # families (docs/HIP.md "Known limitations"); the ported subset lives in
+    # qwen4_kernels.hip.
+    src/models/qwen4/unported.hip
   )
   seppia_link(seppia_model_qwen4_hip PUBLIC
     seppia_model_qwen4_host

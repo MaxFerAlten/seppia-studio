@@ -3,6 +3,20 @@
 #include "core/perf.h"
 #include "models/common/logprob_math.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP seam (same pattern as the qwen4 model TUs): sampler.h already resolves
+// kernels/head_hip and guards <cuda_runtime.h>; the runtime API names below
+// map onto their hip equivalents.
+#include <hip/hip_runtime.h>
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemsetAsync hipMemsetAsync
+#else
+#include <cuda_runtime.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

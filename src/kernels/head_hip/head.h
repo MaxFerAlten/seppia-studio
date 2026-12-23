@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/math.h"
+#include "kernels/common/slot_input.h"
+#include "kernels/common/tree_spec.h"
 #include "seppia/draft.h"
 #include "seppia/types.h"
 
@@ -12,9 +14,12 @@ namespace seppia::kernels::head {
 
 inline constexpr int k_fast_parts = 256;
 inline constexpr int k_fast_max_rows = 8;
+inline constexpr int k_max_batch_decode_m = 32;
+inline constexpr int k_max_rows = k_max_spec_verify_rows;
 inline constexpr int k_residual_span = 1024;
 inline constexpr int k_max_residual_blocks = 512;
 inline constexpr int k_max_sparse_topk = 32;
+inline constexpr int k_max_pruned_topk = 64;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
 struct WorkspaceBytes {
@@ -48,6 +53,19 @@ struct PenaltyParams {
     float repeat = 1.0f;
 };
 
+struct SlotSampling {
+    SamplingParams params{};
+    PenaltyParams penalties{};
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    int32_t forced_token_id = -1;
+    int32_t logprobs_top_k = 0;
+    bool has_bitmask = false;
+    bool has_modifiers = false;
+    bool has_gumbel_coupling = false;
+    bool want_logprobs = false;
+};
+
 struct AcceptResult {
     int32_t accepted = 0;
     int32_t next = 0;
@@ -65,6 +83,8 @@ static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
 static_assert(std::is_trivially_copyable_v<PenaltyParams>);
+static_assert(std::is_trivially_copyable_v<SlotSampling>);
+static_assert(!std::is_polymorphic_v<SlotSampling>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
@@ -180,5 +200,69 @@ void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_de
                         const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
                         int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream,
                         float* top_prob_out_dev = nullptr);
+
+void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int top_k,
+                 const SamplingParams& params, SamplerRng& rng, int32_t* out, Stream stream);
+
+void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
+                        const draft::Proposal& proposal, const SamplingParams& params,
+                        SamplerRng& rng, AcceptResult* out, Stream stream);
+
+void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tree_spec,
+                               AcceptResult* accept_out, TreeCommit* commit_out,
+                               int32_t* emitted_out, Stream stream);
+
+void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                             const TreeSpec* tree_spec, const SamplingParams& params,
+                             uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
+                             TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
+
+// Slots API: declared for header parity with the CUDA head.h. The fused
+// slot kernels live in kernels/head/slots.cu (CUDA-only); the HIP build
+// provides fail-loud stubs in kernels/head_hip/unported.hip.
+struct SlotModifierDesc {
+    const uint32_t* counts_dev = nullptr;
+    const int32_t* bias_ids_dev = nullptr;
+    const float* bias_vals_dev = nullptr;
+    PenaltyParams penalties{};
+    int32_t num_biases = 0;
+    bool has_penalties = false;
+};
+static_assert(std::is_trivially_copyable_v<SlotModifierDesc>);
+static_assert(!std::is_polymorphic_v<SlotModifierDesc>);
+
+void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
+                                int64_t logits_stride_elems, const SlotInput* slots_dev,
+                                const SlotModifierDesc* modifiers_dev,
+                                const int32_t* draft_tokens_dev, Stream stream);
+
+void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_slots, int vocab,
+                                 const SlotInput* slots_dev, const SlotSampling* sampling_dev,
+                                 const int32_t* draft_tokens_dev, int32_t* out_tokens_dev,
+                                 int32_t* out_accepted_dev, SlotError* out_errors_dev,
+                                 Stream stream, const TreeSpec* slot_trees_dev = nullptr,
+                                 SlotTreeCommit* out_commits_dev = nullptr);
+
+void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                               int bucket_slots, int vocab, const SlotInput* slots_dev,
+                               const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
+                               int32_t* out_tokens_dev, int32_t* out_accepted_dev,
+                               SlotError* out_errors_dev, Stream stream,
+                               const TreeSpec* slot_trees_dev = nullptr,
+                               SlotTreeCommit* out_commits_dev = nullptr);
+
+void sample_slots(const float* logits_dev, int bucket_slots, int vocab, int64_t logits_stride_elems,
+                  const SlotInput* slots_dev, const SlotSampling* sampling_dev,
+                  const uint32_t* bitmasks_dev, int bitmask_stride_words,
+                  int32_t* out_tokens_dev, int32_t* out_accepted_dev, SlotError* out_errors_dev,
+                  const Workspace& ws, Stream stream);
+
+void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, int vocab,
+                    int64_t logits_stride_elems, const SlotInput* slots_dev,
+                    const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
+                    const uint32_t* bitmasks_dev, int bitmask_stride_words,
+                    int32_t* out_tokens_dev, int32_t* out_accepted_dev, SlotError* out_errors_dev,
+                    const Workspace& ws, Stream stream, const TreeSpec* slot_trees_dev = nullptr,
+                    SlotTreeCommit* out_commits_dev = nullptr);
 
 }  // namespace seppia::kernels::head

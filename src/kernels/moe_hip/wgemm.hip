@@ -2131,7 +2131,10 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 }  // namespace
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
-                   const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&, hipStream_t stream) {
+                   const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&, hipStream_t stream,
+                   const float2* delta_gu) {
+    SEPPIA_CHECK(delta_gu == nullptr,
+                 "moe::wgemm_gate_up: delta_gu (LoRA delta) is not ported to the HIP backend");
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(

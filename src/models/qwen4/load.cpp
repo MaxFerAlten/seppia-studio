@@ -2,7 +2,11 @@
 #include "models/qwen4/internal.h"
 
 #include "core/cuda_check.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "core/hip/uploader.h"
+#else
 #include "core/uploader.h"
+#endif
 #include "core/check.h"
 #include "core/log.h"
 #include "core/checkpoint.h"
@@ -40,7 +44,17 @@
 #include "seppia/kv.h"
 #include "weights/repack_moe.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaMemcpyKind hipMemcpyKind
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

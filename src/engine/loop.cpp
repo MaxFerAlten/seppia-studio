@@ -681,13 +681,18 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     if (try_admit_idle_slot0(req, full_tokens)) return true;
 
     const int page_tokens = kv_pool_.config().page_tokens;
-    KvMatchResult match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
+    // Runtimes that cannot restore their full state (e.g. recurrent mixer state) from
+    // KV pages must never receive start_pos > 0: skip all prefix-reuse machinery.
+    const bool prefix_reuse_ok = runtime_.supports_prefix_reuse();
+    KvMatchResult match = prefix_reuse_ok
+                              ? kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns)
+                              : KvMatchResult{};
     bool radix_tier_hit =
         match.page_ids.empty() && match.checkpoint_tail_pages.empty() && match.tier_store_id != 0;
 
     const int initial_l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
     const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
-    if (store_ != nullptr &&
+    if (prefix_reuse_ok && store_ != nullptr &&
         bg_park_has_matching_prefix(full_tokens, req->image_digests, eff_tenant,
                                     initial_l1_reused + 1)) {
         drain_bg_park();
@@ -696,7 +701,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                          match.tier_store_id != 0;
     }
     std::optional<tier::PrefixMatch> tier_hit;
-    if (store_ != nullptr && ops_.restore_pages != nullptr &&
+    if (prefix_reuse_ok && store_ != nullptr && ops_.restore_pages != nullptr &&
         cfg_.cache_isolation != tier::CacheIsolation::off) {
         while (radix_tier_hit) {
             if (const auto meta = store_->meta(match.tier_store_id)) {
@@ -1576,8 +1581,8 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     }
     ar->req->done_cv.notify_all();
 
-    if (allow_seal && !ar->req->is_warm_only && store_ != nullptr &&
-        store_->kind() == tier::Kind::disk) {
+    if (allow_seal && !ar->req->is_warm_only && runtime_.supports_prefix_reuse() &&
+        store_ != nullptr && store_->kind() == tier::Kind::disk) {
         (void)park_active_to_tier(*ar, false);
     }
     spec_gate_.release_slot(ar->slot_id);
@@ -1588,6 +1593,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
     const bool keep_idle_slot0 = allow_seal && ar->slot_id == 0 && active_.empty() &&
                                  cfg_.cache_isolation != tier::CacheIsolation::off &&
+                                 runtime_.supports_prefix_reuse() &&
                                  ar->req->max_new_tokens > 0 && kv_tokens > 0;
     if (keep_idle_slot0) {
         idle_slot0_.active = true;

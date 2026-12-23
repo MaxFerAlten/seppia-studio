@@ -8,7 +8,11 @@
 #else
 #include "kernels/dense/dense.h"
 #endif
+#ifndef SEPPIA_HIP_BACKEND
+// No moe_hip mirror for nvfp4_decode yet; HIP callers fall back to the
+// bf16/exl3 paths until Agent A lands kernels/moe_hip/nvfp4_decode.h.
 #include "kernels/moe/nvfp4_decode.h"
+#endif
 #ifdef SEPPIA_HIP_BACKEND
 #include "kernels/norm_hip/norm.h"
 #else

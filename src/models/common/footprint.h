@@ -2,7 +2,11 @@
 
 #include "core/checkpoint.h"
 #include "core/math.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/pruned_unembed.h"
+#else
 #include "kernels/head/pruned_unembed.h"
+#endif
 #include "models/common/dflash2_config.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"

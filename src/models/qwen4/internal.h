@@ -64,8 +64,12 @@
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include "seppia/bf16.h"
+#else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#endif
 
 #include <array>
 #include <cstddef>

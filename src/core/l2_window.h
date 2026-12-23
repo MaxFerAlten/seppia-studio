@@ -3,6 +3,100 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+
+// The L2 persisting access-policy window is CUDA-only: ROCm has no
+// cudaStreamAttributeAccessPolicyWindow equivalent and no persisting-L2
+// device limit. The stub keeps the shared model sources compiling; apply_*
+// always reports failure so perf telemetry records l2_hints=OFF on AMD
+// (expected, documented in docs/HIP.md). The enum mirrors the global CUDA
+// one so unqualified cudaAccessProperty* names in model code resolve.
+enum cudaAccessProperty {
+    cudaAccessPropertyNormal = 0,
+    cudaAccessPropertyStreaming = 1,
+    cudaAccessPropertyPersisting = 2,
+};
+
+#include "seppia/types.h"
+
+// seppia::hip, not seppia::cuda: core/cuda_check.h already declares
+// `namespace cuda = hip` under this backend, and a namespace cannot be
+// reopened through an alias. Shared code reaches these stubs as cuda::*
+// through that alias.
+namespace seppia::hip {
+
+struct L2WindowSpec {
+    void* base_ptr = nullptr;
+    std::size_t num_bytes = 0;
+    float hit_ratio = 0.0f;
+    cudaAccessProperty hit_prop = cudaAccessPropertyPersisting;
+    cudaAccessProperty miss_prop = cudaAccessPropertyStreaming;
+};
+
+inline bool apply_l2_access_window(Stream stream, const L2WindowSpec& spec) noexcept {
+    (void)stream;
+    (void)spec;
+    return false;
+}
+
+inline bool clear_l2_access_window(Stream stream) noexcept {
+    (void)stream;
+    return false;
+}
+
+class L2PersistPartition {
+  public:
+    L2PersistPartition() noexcept = default;
+
+    explicit L2PersistPartition(std::size_t bytes, int device = -1) noexcept {
+        (void)bytes;
+        (void)device;
+    }
+
+    L2PersistPartition(const L2PersistPartition&) = delete;
+    L2PersistPartition& operator=(const L2PersistPartition&) = delete;
+
+    L2PersistPartition(L2PersistPartition&& other) noexcept {
+        (void)other;
+    }
+    L2PersistPartition& operator=(L2PersistPartition&& other) noexcept {
+        (void)other;
+        return *this;
+    }
+
+    void reset() noexcept {}
+
+    [[nodiscard]] bool active() const noexcept { return false; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return 0; }
+    [[nodiscard]] int device() const noexcept { return -1; }
+
+    [[nodiscard]] static int refcount(int device) noexcept {
+        (void)device;
+        return 0;
+    }
+};
+
+class L2PersistSuspendGuard {
+  public:
+    explicit L2PersistSuspendGuard(Stream primary, Stream aux = nullptr) noexcept {
+        (void)primary;
+        (void)aux;
+    }
+
+    ~L2PersistSuspendGuard() noexcept = default;
+
+    L2PersistSuspendGuard(const L2PersistSuspendGuard&) = delete;
+    L2PersistSuspendGuard& operator=(const L2PersistSuspendGuard&) = delete;
+    L2PersistSuspendGuard(L2PersistSuspendGuard&&) = delete;
+    L2PersistSuspendGuard& operator=(L2PersistSuspendGuard&&) = delete;
+
+    [[nodiscard]] int suspended_count() const noexcept { return 0; }
+};
+
+}  // namespace seppia::hip
+
+#else
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -214,3 +308,5 @@ class L2PersistSuspendGuard {
 };
 
 }  // namespace seppia::cuda
+
+#endif

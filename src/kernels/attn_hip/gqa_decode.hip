@@ -15,6 +15,11 @@ constexpr int k_pack_nw = 4;
 constexpr int k_pack_nt = k_pack_nw * 32;
 constexpr int k_seal_batch_layers = 16;
 constexpr int k_part_stride = k_gqa_d + 4;
+// HIP: keep the gfx1151-tuned split cap at 32 (the neutral k_gqa_max_splits
+// is 128). Scratch sizing (gqa_decode_scratch_bytes) and the clamp in
+// gqa_decode read this same constant, so the partial buffer stays ~4x
+// smaller than the neutral ceiling while host and kernel stay in lockstep.
+constexpr int k_gqa_splits_cap = 32;
 
 constexpr int k_tc_nw = 4;
 constexpr int k_tc_nt = k_tc_nw * 32;
@@ -1875,10 +1880,10 @@ void gqa_seal_step(const GqaSealStep& args, Stream stream) {
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape) noexcept {
     if (max_m <= 0 || shape.q_heads <= 0) return 0;
     return static_cast<std::size_t>(max_m) * static_cast<std::size_t>(shape.q_heads) *
-           k_gqa_max_splits * k_part_stride * sizeof(float);
+           k_gqa_splits_cap * k_part_stride * sizeof(float);
 }
 
-void gqa_decode(const GqaDecode& args, Stream stream) {
+bool gqa_decode(const GqaDecode& args, Stream stream) {
     validate_gqa_shape(args.shape, "gqa_decode: invalid shape");
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_gqa_max_m, "gqa_decode: invalid m");
     SEPPIA_CHECK(args.q != nullptr && args.out != nullptr, "gqa_decode: null q/out");
@@ -1952,7 +1957,7 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
             (use_tc_dense_m || use_tc_split) ? q_groups : (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
         const int base_ctas =
             std::max(1, (use_tc_dense_m ? 1 : args.m) * args.shape.kv_heads * eff_q_groups);
-        const int max_sp = std::clamp((use_tc_split ? 256 : 128) / base_ctas, 1, k_gqa_max_splits);
+        const int max_sp = std::clamp((use_tc_split ? 256 : 128) / base_ctas, 1, k_gqa_splits_cap);
         splits = std::min(max_sp, (eff_keys + 15) / 16);
     }
 
@@ -1961,6 +1966,10 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
         run_gqa_decode<decltype(tag)>(args, splits, use_tc_dense_m, use_tc_split, gate_hs, gate_rs,
                                       scale_log2e, s);
     });
+    // HIP: the ported decode kernels never emit q8-ready output (q8_qs/q8_ds
+    // are unused), so always report "not ready" and let the caller re-quantize
+    // instead of lying about a scratch buffer that was never written.
+    return false;
 }
 
 }  // namespace seppia::kernels::attn

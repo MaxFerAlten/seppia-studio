@@ -3,12 +3,27 @@
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/perf.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/cache.h"
+#else
 #include "kernels/moe/cache.h"
+#endif
 #include "models/common/model.h"
 #include "models/common/spill_moe.h"
 #include "seppia/vram.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+// Zero-fill + VRAM-probe calls only; the aliases keep the shared body
+// source-compatible under the HIP backend.
+#define cudaStream_t hipStream_t
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaMemGetInfo hipMemGetInfo
+#define cudaSuccess hipSuccess
+#define cudaGetLastError hipGetLastError
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>

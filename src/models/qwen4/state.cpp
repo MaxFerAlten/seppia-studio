@@ -7,13 +7,33 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/gdn_hip/gdn.h"
+#else
 #include "kernels/gdn/gdn.h"
+#endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/head_hip/head.h"
+#else
 #include "kernels/head/head.h"
+#endif
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemsetAsync hipMemsetAsync
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

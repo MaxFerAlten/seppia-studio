@@ -121,7 +121,8 @@ void Loop::release_idle_slot0() noexcept {
 bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                                 std::vector<int32_t>& full_tokens) {
     if (!idle_slot0_.active) return false;
-    if (!active_.empty() || cfg_.cache_isolation == tier::CacheIsolation::off) {
+    if (!active_.empty() || cfg_.cache_isolation == tier::CacheIsolation::off ||
+        !runtime_.supports_prefix_reuse()) {
         release_idle_slot0();
         return false;
     }

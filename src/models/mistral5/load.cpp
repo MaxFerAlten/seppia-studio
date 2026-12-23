@@ -7,6 +7,7 @@
 #include "models/mistral5/kernels/m5.h"
 #include "models/mistral5/mistral5_internal.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -58,9 +59,11 @@ class Loader {
 
     std::size_t total_bytes() const noexcept { return raw_bytes_ + bf16_bytes_; }
 
-    const void* raw(const std::string& name) {
+    void* alloc(std::size_t bytes) { return w_.heap.alloc(bytes, k_align_bytes); }
+
+    const void* raw(const std::string& name, void* at = nullptr) {
         const checkpoint::TensorInfo& t = bundle_.require(name);
-        void* dst = w_.heap.alloc(t.bytes, k_align_bytes);
+        void* dst = at != nullptr ? at : w_.heap.alloc(t.bytes, k_align_bytes);
         pending_.push_back(Pending{&t, dst});
         pending_bytes_ += t.bytes;
         if (pending_bytes_ >= k_upload_batch_bytes) flush();
@@ -72,9 +75,14 @@ class Loader {
         return static_cast<const float*>(raw(name));
     }
 
-    Dense dense(const std::string& name, int cols, int rows, bool with_bf16) {
+    Dense dense(const std::string& name, int cols, int rows, bool with_bf16, bool pack = true, void* at = nullptr) {
         tensor(name, weights::Storage::q8_0, {cols, rows});
-        Dense d{raw(name), nullptr, rows, cols};
+        Dense d{raw(name, at), nullptr, rows, cols};
+        if (pack && kern::q8_packable(cols)) {
+            d.packed = true;
+            pack_jobs_.push_back(d);
+            pack_max_bytes_ = std::max(pack_max_bytes_, static_cast<std::size_t>(rows) * kern::q8_row_bytes(cols));
+        }
         if (with_bf16) {
             const std::size_t elems = static_cast<std::size_t>(rows) * cols;
             auto* dst = static_cast<__nv_bfloat16*>(w_.heap.alloc(elems * sizeof(__nv_bfloat16), k_align_bytes));
@@ -104,6 +112,17 @@ class Loader {
     void finish() {
         flush();
         for (const BfJob& j : bf_jobs_) kern::dequant_q8(j.dst, j.src, j.elems, stream_);
+        if (!pack_jobs_.empty()) {
+            hip::Arena tmp;
+            tmp.resize(pack_max_bytes_);
+            for (const Dense& d : pack_jobs_) {
+                const std::size_t bytes = static_cast<std::size_t>(d.rows) * kern::q8_row_bytes(d.cols);
+                kern::repack_q8(tmp.data(), d.q8, d.rows, d.cols, stream_);
+                HIP_CHECK(hipMemcpyAsync(const_cast<void*>(d.q8), tmp.data(), bytes, hipMemcpyDeviceToDevice,
+                                         stream_));
+            }
+            hip::sync_setup(stream_);
+        }
         hip::sync_setup(stream_);
         uploader_.release_gpu();
     }
@@ -115,6 +134,8 @@ class Loader {
     hip::Uploader uploader_;
     std::vector<Pending> pending_;
     std::vector<BfJob> bf_jobs_;
+    std::vector<Dense> pack_jobs_;
+    std::size_t pack_max_bytes_ = 0;
     std::size_t pending_bytes_ = 0;
     std::size_t loaded_bytes_ = 0;
     std::size_t raw_bytes_ = 0;
@@ -231,12 +252,25 @@ void plan_gdp(Loader& l, const Names& n, const Arch& a) {
 GdpWeights load_gdp(Loader& l, const Names& n, const Arch& a) {
     const int e = a.hidden;
     GdpWeights w;
-    w.q = l.dense(n.at("gdp_q.weight"), e, a.gdp_q_dim(), true);
-    w.k = l.dense(n.at("gdp_k.weight"), e, a.gdp_k_dim(), true);
-    w.v = l.dense(n.at("gdp_v.weight"), e, a.gdp_v_in_dim(), true);
-    w.decay = l.dense(n.at("gdp_decay.weight"), e, a.gdp_heads, true);
-    w.beta = l.dense(n.at("gdp_beta.weight"), e, a.gdp_heads * a.gdp_householder, true);
-    w.gate = l.dense(n.at("gdp_gate.weight"), e, a.gdp_out_dim(), true);
+    const int in_rows[] = {a.gdp_q_dim(), a.gdp_k_dim(), a.gdp_v_in_dim(), a.gdp_heads,
+                           a.gdp_heads * a.gdp_householder, a.gdp_out_dim()};
+    int total_rows = 0;
+    for (const int r : in_rows) total_rows += r;
+    const std::size_t row_bytes = kern::q8_row_bytes(e);
+    auto* in = static_cast<char*>(l.alloc(static_cast<std::size_t>(total_rows) * row_bytes));
+    std::size_t at = 0;
+    auto next = [&](const char* name, int rows) {
+        Dense d = l.dense(n.at(name), e, rows, true, true, in + at);
+        at += static_cast<std::size_t>(rows) * row_bytes;
+        return d;
+    };
+    w.q = next("gdp_q.weight", in_rows[0]);
+    w.k = next("gdp_k.weight", in_rows[1]);
+    w.v = next("gdp_v.weight", in_rows[2]);
+    w.decay = next("gdp_decay.weight", in_rows[3]);
+    w.beta = next("gdp_beta.weight", in_rows[4]);
+    w.gate = next("gdp_gate.weight", in_rows[5]);
+    w.in = Dense{in, nullptr, total_rows, e, w.q.packed};
     w.out = l.dense(n.at("gdp_out.weight"), a.gdp_out_dim(), e, true);
     l.tensor(n.at("gdp_q_conv.weight"), weights::Storage::f32, {a.gdp_conv, a.gdp_q_dim()});
     w.q_conv = static_cast<const float*>(l.raw(n.at("gdp_q_conv.weight")));
@@ -295,8 +329,8 @@ void plan_mtp(Loader& l, const Arch& a) {
                              "ffn_norm.weight"}) {
         l.plan(n.at(norm), weights::Storage::f32, {e}, false);
     }
-    l.plan(n.at("eh_proj.weight"), weights::Storage::q8_0, {2 * e, e}, false);
-    plan_attn(l, n, a, false);
+    l.plan(n.at("eh_proj.weight"), weights::Storage::q8_0, {2 * e, e}, true);
+    plan_attn(l, n, a, true);
     plan_moe(l, n, a, false, false);
 }
 
@@ -310,8 +344,8 @@ MtpWeights load_mtp(Loader& l, const Arch& a) {
     w.head_norm = l.f32(n.at("shared_head_norm.weight"), e);
     w.attn_norm = l.f32(n.at("attn_norm.weight"), e);
     w.ffn_norm = l.f32(n.at("ffn_norm.weight"), e);
-    w.eh_proj = l.dense(n.at("eh_proj.weight"), 2 * e, e, false);
-    w.attn = load_attn(l, n, a, false);
+    w.eh_proj = l.dense(n.at("eh_proj.weight"), 2 * e, e, true);
+    w.attn = load_attn(l, n, a, true);
     w.moe = load_moe(l, n, a, false, false);
     return w;
 }
@@ -344,7 +378,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const Arch& arch
 
     w->heap.grow(l.total_bytes() + k_heap_chunk_bytes, k_heap_chunk_bytes);
     w->embed_q8 = l.raw("token_embd.weight");
-    w->head = l.dense("output.weight", e, arch.vocab, false);
+    w->head = l.dense("output.weight", e, arch.vocab, false, false);
     w->head_read = l.f32("output_wide_read.weight", arch.wide);
     w->head_norm = l.f32("output_norm.weight", e);
     w->blocks.reserve(static_cast<std::size_t>(arch.blocks));

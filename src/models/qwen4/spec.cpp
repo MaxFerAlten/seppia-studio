@@ -10,7 +10,16 @@
 #include "models/common/spec/round.h"
 #include "models/qwen4/kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>

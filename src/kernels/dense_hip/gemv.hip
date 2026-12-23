@@ -27,43 +27,6 @@ constexpr int k_proj_splitk = 3;
 constexpr int k_conv_splitk = 8;
 constexpr int k_head_splitk = 3;
 
-void validate_dense(const weights::Dense& w, int expected_k, bool allow_row_map) {
-    SEPPIA_CHECK(w.data != nullptr && w.rows > 0 && w.cols > 0, "dense: empty weight matrix");
-    SEPPIA_CHECK(expected_k <= 0 || w.cols == expected_k, "dense: unexpected weight cols");
-    SEPPIA_CHECK(allow_row_map || w.row_map == nullptr, "dense: row_map not supported for this op");
-    switch (w.format) {
-        case weights::DenseFormat::bf16:
-            SEPPIA_CHECK(w.scales == nullptr && (w.cols % 8 == 0), "dense bf16: bad layout");
-            break;
-        case weights::DenseFormat::fp8:
-        case weights::DenseFormat::int8:
-            SEPPIA_CHECK(w.scales != nullptr && (w.cols % 16 == 0), "dense fp8/int8: bad layout");
-            break;
-        case weights::DenseFormat::int4:
-            SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0),
-                         "dense int4: requires group_elems == 128 and cols % 128 == 0");
-            break;
-        case weights::DenseFormat::q4_0:
-        case weights::DenseFormat::q5_0:
-        case weights::DenseFormat::q8_0:
-        case weights::DenseFormat::iq4_nl:
-        case weights::DenseFormat::mxfp4:
-            SEPPIA_CHECK((w.cols % 32) == 0, "dense 32-block quant: cols % 32 != 0");
-            break;
-        case weights::DenseFormat::q4_k:
-        case weights::DenseFormat::q5_k:
-        case weights::DenseFormat::q6_k:
-        case weights::DenseFormat::iq4_xs:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense 256-block quant: cols % 256 != 0");
-            break;
-        case weights::DenseFormat::exl3:
-            SEPPIA_CHECK(w.scales != nullptr && w.zeros != nullptr && w.group_elems == 128 &&
-                             (w.rows % 128) == 0 && (w.cols % 128) == 0 && w.row_map == nullptr,
-                         "dense exl3: requires suh/svh, 128-aligned shape, and no row_map");
-            break;
-    }
-}
-
 // On sm_90+ PDL, memory-clobber loads keep dependent activation reads after griddepcontrol.wait.
 __device__ __forceinline__ uint4 load_x_u4(const void* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -2559,7 +2522,7 @@ void dispatch_gemv_topk_fmt(const weights::Dense& w, const __hip_bfloat16* x, in
 void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments, int nseg,
           float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(xin_bf16 && segments && out && nseg > 0, "dense::proj: invalid argument");
-    validate_dense(w, k_h, true);
+    weights::validate_dense(w, k_h, true);
     auto make = [&](auto mc) {
         constexpr int k_m = decltype(mc)::value;
         return ProjEpi<k_m>{static_cast<const __hip_bfloat16*>(xin_bf16), segments, nseg, w.rows, out};
@@ -2573,7 +2536,7 @@ void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* 
                const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && conv_w && conv_state && out, "dense::proj_conv: null argument");
     SEPPIA_CHECK(w.rows == k_h, "dense::proj_conv: w.rows must be 2304");
-    validate_dense(w, 3072, false);
+    weights::validate_dense(w, 3072, false);
     dispatch_gemv_impl<3072, 32, k_conv_splitk, k_mma_u_q, ConvEpi, false, false>(
         w, m, facts, paths, stream, [&](auto mc) {
             constexpr int k_m = decltype(mc)::value;
@@ -2591,7 +2554,7 @@ void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const fl
     }
     SEPPIA_CHECK(x_bf16 && conv_w && conv_state && out, "dense::proj_conv_tree: null argument");
     SEPPIA_CHECK(w.rows == k_h, "dense::proj_conv_tree: w.rows must be 2304");
-    validate_dense(w, 3072, false);
+    weights::validate_dense(w, 3072, false);
     dispatch_gemv_impl<3072, 32, k_conv_splitk, k_mma_u_q, ConvTreeEpi, false, false>(
         w, m, facts, paths, stream, [&](auto mc) {
             constexpr int k_m = decltype(mc)::value;
@@ -2603,7 +2566,7 @@ void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const fl
 void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && out, "dense::head: null argument");
-    validate_dense(w, k_h, true);
+    weights::validate_dense(w, k_h, true);
     auto make = [&](auto mc) {
         constexpr int k_m = decltype(mc)::value;
         return HeadEpi<k_m>{static_cast<const __hip_bfloat16*>(x_bf16), w.rows, out};
@@ -3715,7 +3678,7 @@ void launch_dp4a_gemv_prepared(const weights::Dense& w, const Q8ScratchDev& q8, 
 void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out_f32,
               uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && (out_f32 || out_bf16), "dense::gemv: null argument");
-    validate_dense(w, k, true);
+    weights::validate_dense(w, k, true);
     SEPPIA_CHECK(w.format != weights::DenseFormat::exl3,
                  "dense::gemv: call exl3_gemv with caller-owned scratch");
     auto make = [&](auto mc) {
@@ -3768,7 +3731,11 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 }
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
-               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+               DenseEpilogue epi) {
+    SEPPIA_CHECK(epi.kind == DenseEpilogueKind::none,
+                 "dense::gemv_bf16: epilogues are not ported to the HIP backend");
+    (void)epi;
     run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream);
 }
 
@@ -3815,7 +3782,7 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
         return;
     }
     SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
-    validate_dense(w, cols, true);
+    weights::validate_dense(w, cols, true);
     const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), q8_slot);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
@@ -3825,7 +3792,29 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
     });
 }
 
-bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept {
+void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                        void* out_bf16, const Q8Scratch& q8, const gpu::Facts& facts,
+                        const gpu::Paths& paths, Stream stream) {
+    if (!can_prepare_q8_1(w, m) || w.cols != cols || q8.qs == nullptr || q8.ds == nullptr) {
+        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
+        return;
+    }
+    SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
+    SEPPIA_CHECK(w.layout != weights::DenseLayout::s8tc_16x32,
+                 "dense::gemv_bf16_prepared: s8tc_16x32 layout is not ported to the HIP backend");
+    weights::validate_dense(w, cols, true);
+    const Q8ScratchDev dev{q8.qs, reinterpret_cast<float2*>(q8.ds), nullptr, nullptr};
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    dispatch_m(m, "dense::gemv_bf16_prepared: m must be in 1..8", [&](auto mc) {
+        launch_dp4a_gemv_prepared<std::decay_t<decltype(mc)>::value>(
+            w, dev, x_bf16, static_cast<uint16_t*>(out_bf16), facts.sms, use_pdl, use_l2, stream);
+    });
+}
+
+bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
+                      bool require_q8_out) noexcept {
+    (void)require_q8_out;
     if (!can_prepare_q8_1(w, m)) return false;
     if (silu_rows <= 0 || (silu_rows & 31) != 0 || (silu_rows >> 5) > k_q8_max_blocks) {
         return false;
@@ -3840,7 +3829,7 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
     SEPPIA_CHECK(w.cols == cols && can_gemv_silu_q8(w, m, spec.silu_rows, spec.tail_rows),
                  "dense::gemv_silu_q8: invalid spec or weight");
     SEPPIA_CHECK(spec.q8_in_slot != spec.q8_out_slot, "dense::gemv_silu_q8: aliasing q8 slots");
-    validate_dense(w, cols, true);
+    weights::validate_dense(w, cols, true);
     if (!x_q8_ready) {
         prepare_q8_1(x_bf16, m, cols, q8_1_needs_sum(w.format), stream, spec.q8_in_slot);
     }
@@ -3879,7 +3868,7 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
                  "dense::gemv_gated_mix: invalid weight or spec");
     SEPPIA_CHECK(!spec.emit_q8 || spec.q8_in_slot != spec.q8_out_slot,
                  "dense::gemv_gated_mix: aliasing q8 slots");
-    validate_dense(w, cols, false);
+    weights::validate_dense(w, cols, false);
     if (!x_q8_ready) {
         prepare_q8_1(x_bf16, m, cols, q8_1_needs_sum(w.format), stream, spec.q8_in_slot);
     }
@@ -3930,8 +3919,8 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
     (void)x_bf16;
     SEPPIA_CHECK(supports_gemv_swiglu(w_gate, w_up, m) && w_gate.cols == cols,
                  "dense::gemv_swiglu_bf16_prepared: unsupported weights");
-    validate_dense(w_gate, cols, false);
-    validate_dense(w_up, cols, false);
+    weights::validate_dense(w_gate, cols, false);
+    weights::validate_dense(w_up, cols, false);
     const Q8ScratchDev base_q8 = q8_scratch_for_current_device();
     const Q8ScratchDev q8_in = slot_of(base_q8, q8_in_slot);
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
@@ -3973,7 +3962,7 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                  "dense::gemv_topk: unsupported shape or format");
     SEPPIA_CHECK(valid_rows >= top_k && valid_rows <= w.rows,
                  "dense::gemv_topk: invalid valid_rows");
-    validate_dense(w, k, true);
+    weights::validate_dense(w, k, true);
     const int n_blocks = gemv_topk_blocks(valid_rows);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;

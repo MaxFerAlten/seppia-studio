@@ -31,7 +31,11 @@
 #else
 #include "kernels/moe/moe.h"
 #endif
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/moe_hip/nvfp4_decode.h"
+#else
 #include "kernels/moe/nvfp4_decode.h"
+#endif
 #ifdef SEPPIA_HIP_BACKEND
 #include "kernels/norm_hip/norm.h"
 #else
@@ -47,7 +51,26 @@
 #include "models/common/spec/suffix.h"
 #include "models/qwen4/kernels.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+#include <hip/hip_runtime.h>
+#define cudaEventRecordExternal hipEventRecordExternal
+#define cudaEventRecordWithFlags hipEventRecordWithFlags
+#define cudaEvent_t hipEvent_t
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyDefault hipMemcpyDefault
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaSetDevice hipSetDevice
+#define cudaStreamCaptureStatus hipStreamCaptureStatus
+#define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
+#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaStreamIsCapturing hipStreamIsCapturing
+#define cudaStream_t hipStream_t
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>

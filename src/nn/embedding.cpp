@@ -16,7 +16,26 @@
 #endif
 #include "nn/nn_internal.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP backend: map the CUDA runtime query/copy calls used below to hip.
+#include <hip/hip_runtime.h>
+#define cudaError_t hipError_t
+#define cudaGetDevice hipGetDevice
+#define cudaGetLastError hipGetLastError
+#define cudaSuccess hipSuccess
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaStreamCaptureStatus hipStreamCaptureStatus
+#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
+#define cudaStreamIsCapturing hipStreamIsCapturing
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaEventDisableTiming hipEventDisableTiming
+#else
 #include <cuda_runtime_api.h>
+#endif
 
 #include <algorithm>
 #include <array>

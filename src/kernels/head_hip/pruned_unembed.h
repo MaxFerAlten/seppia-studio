@@ -12,6 +12,7 @@ namespace seppia::kernels::head::pruned {
 
 inline constexpr int k_hidden = 2304;
 inline constexpr int k_max_rows = 8;
+inline constexpr int k_max_batch_rows = k_max_rows;
 inline constexpr int k_max_top_k = 32;
 inline constexpr int k_words_per_plane = k_hidden / 32;
 inline constexpr int k_k_tiles = k_hidden / 256;
@@ -20,6 +21,41 @@ inline constexpr std::size_t k_align_bytes = 256;
 
 static_assert(k_hidden == 2304 && (k_hidden % 256) == 0);
 static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
+
+// The mirror kernels only implement the b1-xor MMA pipeline; the mode enum and
+// defaults exist so shared call sites (pruned_head.h bind_index) stay source
+// compatible with the generic CUDA header.
+enum class MmaMode : uint8_t {
+    auto_select = 0,
+    b1_xor = 1,
+    s8 = 2,
+};
+
+constexpr MmaMode default_mma_mode(int cc_major) noexcept {
+    (void)cc_major;
+    return MmaMode::b1_xor;
+}
+
+constexpr bool is_supported_cols(int cols) noexcept { return cols == k_hidden; }
+
+constexpr bool supports_format(
+    weights::DenseFormat fmt,
+    weights::DenseLayout layout = weights::DenseLayout::row_major) noexcept {
+    // Fixed-shape port: only the row-major bf16/fp8/int8 dequant paths exist
+    // (see dispatch_format in pruned_unembed.hip).
+    if (layout != weights::DenseLayout::row_major) return false;
+    return fmt == weights::DenseFormat::bf16 || fmt == weights::DenseFormat::fp8 ||
+           fmt == weights::DenseFormat::int8;
+}
+
+constexpr bool supports_weights(const weights::Dense& w) noexcept {
+    if (w.data == nullptr || w.rows <= 0 || w.cols != k_hidden || w.row_map != nullptr) {
+        return false;
+    }
+    if (!supports_format(w.format, w.layout)) return false;
+    if (w.format == weights::DenseFormat::bf16) return w.scales == nullptr;
+    return w.scales != nullptr;
+}
 
 struct IndexBytes {
     std::size_t plane01_bytes = 0;
@@ -114,7 +150,14 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
 }
 
-inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden) noexcept {
+constexpr std::size_t reserve_bytes(int rows, int cols = k_hidden) noexcept {
+    return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
+}
+
+inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden, int sms = 0,
+                        MmaMode mma_mode = MmaMode::auto_select) noexcept {
+    (void)sms;
+    (void)mma_mode;  // fixed k_pass1_ctas pipeline; no SM-count/mode tuning on this backend
     const IndexBytes b = index_bytes(rows, cols);
     if (!base || b.total_bytes == 0 || bytes < b.total_bytes) return Index{};
     auto* p = static_cast<uint8_t*>(base);
@@ -147,11 +190,17 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
 
 void build(const weights::Dense& w, const Index& idx, Stream stream);
 
+// Signatures mirror the CUDA SSOT (kernels/head/pruned_unembed.h). topk's
+// round_bf16_out is fully ported. argmax's softcap/max_prob_out are accepted
+// for signature parity but the ported kernel hard-caps logits at 30.0f and
+// cannot emit max probabilities, so the launchers below fail loud on any
+// non-default value (see pruned_unembed.hip).
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
-            const Workspace& ws, Stream stream, Stats* stats_dev = nullptr);
+            const Workspace& ws, Stream stream, Stats* stats_dev = nullptr,
+            float softcap = 30.0f, float* max_prob_out = nullptr);
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
-          Stats* stats_dev = nullptr);
+          Stats* stats_dev = nullptr, bool round_bf16_out = true);
 
 }  // namespace seppia::kernels::head::pruned

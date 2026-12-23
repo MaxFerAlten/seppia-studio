@@ -5,7 +5,12 @@
 #include <cstddef>
 #include <span>
 
+#if defined(SEPPIA_HIP_BACKEND) && SEPPIA_HIP_BACKEND
+namespace seppia::hip {
+#else
 namespace seppia::cuda {
+#endif
+
 
 struct DmaCopy {
     void* dst = nullptr;
@@ -52,4 +57,9 @@ void unpack_segments_window(DmaBatch& batch, std::span<const DeviceSegment> segm
                             const void* stage_dev, std::size_t chunk_bytes, std::size_t byte_offset,
                             Stream stream);
 
+#if defined(SEPPIA_HIP_BACKEND) && SEPPIA_HIP_BACKEND
+}  // namespace seppia::hip
+#else
 }  // namespace seppia::cuda
+#endif
+

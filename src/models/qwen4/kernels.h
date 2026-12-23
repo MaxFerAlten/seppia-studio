@@ -18,8 +18,15 @@
 #include "seppia/kv.h"
 #include "seppia/weights.h"
 
+#ifdef SEPPIA_HIP_BACKEND
+// HIP: hybrid.h (above) already aliases cudaStream_t -> hipStream_t and
+// provides __nv_bfloat16 via seppia/bf16.h; ROCm has no cuda_bf16.h /
+// cuda_runtime.h.
+#include "seppia/bf16.h"
+#else
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -27,30 +34,107 @@
 
 namespace seppia::models::qwen4::kernels_q4 {
 
+// Type re-exports stay on both backends.
+using hybrid_ops::QsaDirectKvStore;
+using hybrid_ops::SoloStepArgs;
+using hybrid_ops::SoloStepOut;
+
+// HIP: qwen4_kernels.hip defines the ported launcher subset locally in this
+// namespace (apply_imrope_neox_bf16, gdn_compute_gates_strided,
+// grouped_rms_norm_bf16, hc_post_combine, hc_post_combine_moe_slots,
+// mtp_concat_eh_bf16, q_extract_rmsnorm, qsa_qkv_prep_bf16, scale_bf16_unpad,
+// select_row_bf16, split_cols_bf16, split_qkv_bf16); re-exporting the same
+// names from hybrid_ops here would collide with those definitions.
+#ifndef SEPPIA_HIP_BACKEND
 using hybrid_ops::apply_imrope_neox_bf16;
-using hybrid_ops::apply_solo_step_args;
-using hybrid_ops::compact_batch_rows_u16;
-using hybrid_ops::compact_rows_u16;
-using hybrid_ops::copy_strided_bf16;
 using hybrid_ops::gdn_compute_gates_strided;
 using hybrid_ops::grouped_rms_norm_bf16;
 using hybrid_ops::hc_post_combine;
 using hybrid_ops::hc_post_combine_moe_slots;
-using hybrid_ops::mask_inactive_router_rows;
 using hybrid_ops::mtp_concat_eh_bf16;
-using hybrid_ops::patch_batch_draft_tokens;
-using hybrid_ops::patch_batch_tree_specs;
 using hybrid_ops::q_extract_rmsnorm;
 using hybrid_ops::qsa_qkv_prep_bf16;
-using hybrid_ops::qsa_qkv_prep_slots_bf16;
-using hybrid_ops::QsaDirectKvStore;
 using hybrid_ops::scale_bf16_unpad;
-using hybrid_ops::select_last_row_bf16;
 using hybrid_ops::select_row_bf16;
-using hybrid_ops::SoloStepArgs;
-using hybrid_ops::SoloStepOut;
 using hybrid_ops::split_cols_bf16;
 using hybrid_ops::split_qkv_bf16;
+#else
+// HIP: qwen4_kernels.hip defines these ported launchers locally in this
+// namespace, so declare them directly here (signatures mirror hybrid.h;
+// cvec_dir / tree_depth_dev / kv_store are fail-loud on this backend because
+// they are not ported yet -- see docs/HIP.md).
+bool grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
+                           int groups, int group_dim, float eps, cudaStream_t stream,
+                           int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
+
+bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
+                     const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
+                     const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                     const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
+                     int hc_count, float eps, cudaStream_t stream,
+                     int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
+                     const float* cvec_dir = nullptr);
+
+bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f32,
+                               const int32_t* slot_idx, int top_k, int experts,
+                               const __nv_bfloat16* shared_out,
+                               const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                               const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
+                               int hidden, int hc_count, float eps, cudaStream_t stream,
+                               int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
+                               const float* cvec_dir = nullptr);
+
+void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,
+                       int tokens, int q_heads, int head_dim, float eps, cudaStream_t stream);
+
+void split_cols_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
+                     int tokens, int cols_a, int cols_b, cudaStream_t stream);
+
+void split_qkv_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_q, __nv_bfloat16* dst_k,
+                    __nv_bfloat16* dst_v, int tokens, int cols_q, int cols_k, int cols_v,
+                    cudaStream_t stream);
+
+void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bfloat16* k_src,
+                       int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
+                       const float* q_norm_w, const float* k_norm_w, __nv_bfloat16* q_out,
+                       __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
+                       int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
+                       int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
+                       const int8_t* tree_depth_dev = nullptr,
+                       const QsaDirectKvStore* kv_store = nullptr);
+
+void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
+                               const float* dt_bias, int tokens, int v_heads, float* g_out,
+                               float* beta_out, cudaStream_t stream, bool a_is_neg_exp = false);
+
+void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
+                      const float* row_scales, const float* col_scales, int rows, int cols,
+                      cudaStream_t stream);
+
+void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloat16* dst,
+                     cudaStream_t stream);
+
+void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
+                            int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
+                            float rope_theta, cudaStream_t stream);
+
+void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm,
+                        __nv_bfloat16* out, int tokens, int hidden, int hc_count,
+                        cudaStream_t stream);
+#endif
+
+// The remaining hybrid_ops launchers stay re-exported on both backends.
+// Their CUDA implementations live in hybrid/kernels/ops.cu (CUDA-only); on
+// HIP they are fail-loud link stubs in models/common/unported.hip.
+using hybrid_ops::apply_solo_step_args;
+using hybrid_ops::compact_batch_rows_u16;
+using hybrid_ops::compact_rows_u16;
+using hybrid_ops::copy_strided_bf16;
+using hybrid_ops::mask_inactive_router_rows;
+using hybrid_ops::patch_batch_draft_tokens;
+using hybrid_ops::patch_batch_tree_specs;
+using hybrid_ops::qsa_qkv_prep_slots_bf16;
+using hybrid_ops::select_last_row_bf16;
 using hybrid_ops::verify_accept_tree_topk_dev;
 using hybrid_ops::zero_inactive_rows_bf16;
 

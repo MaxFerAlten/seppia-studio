@@ -10,8 +10,7 @@
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
-
-#include <cuda_bf16.h>
+#include "seppia/bf16.h"
 
 #include <array>
 #include <cstddef>

@@ -20,7 +20,7 @@ namespace cuda = hip;
 #include "kernels/head/head.h"
 #endif
 #include "models/common/model.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 

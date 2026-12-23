@@ -3,7 +3,11 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/memory.h"
+#ifdef SEPPIA_HIP_BACKEND
+#include "kernels/dense_hip/dense.h"
+#else
 #include "kernels/dense/dense.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>

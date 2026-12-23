@@ -14,6 +14,13 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #endif
+#ifdef SEPPIA_HIP_BACKEND
+// HIP backend: MoE::decode gates on a stream event; map the CUDA event API
+// (same macro-seam pattern as models/common/graph.h).
+#include <hip/hip_runtime.h>
+#define cudaEvent_t hipEvent_t
+#define cudaStreamWaitEvent hipStreamWaitEvent
+#endif
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"

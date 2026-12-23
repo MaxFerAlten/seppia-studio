@@ -15,9 +15,18 @@
 #include <utility>
 #include <vector>
 
+#ifdef SEPPIA_HIP_BACKEND
+// Under HIP `seppia::cuda` is a namespace alias for `seppia::hip` (see
+// core/cuda_check.h), so forward-declare the Uploader into the hip namespace
+// instead of reopening `seppia::cuda` (which would clash with the alias).
+namespace seppia::hip {
+class Uploader;
+}
+#else
 namespace seppia::cuda {
 class Uploader;
 }
+#endif
 
 namespace seppia::safetensors {
 class File;
